@@ -1,37 +1,44 @@
 package org.demarzo.f2livescoring.model;
 
 import jakarta.persistence.*;
-import lombok.Data;
-import lombok.extern.slf4j.Slf4j;
+import lombok.Getter;
+import lombok.NoArgsConstructor;
+import lombok.Setter;
 
-@Slf4j
-@Data
+import java.math.BigDecimal;
+
+@Getter
+@Setter
+@NoArgsConstructor
 @Entity
-@Table
+@Table(name = "workout_block_movement")
 public class WorkoutBlockMovement {
+
     @Id
+    @GeneratedValue(strategy = GenerationType.IDENTITY)
     private Long id;
 
-    @ManyToOne
+    @ManyToOne(fetch = FetchType.LAZY, optional = false)
+    @JoinColumn(name = "workout_block_id", nullable = false)
+    private WorkoutBlock workoutBlock;
+
+    @ManyToOne(fetch = FetchType.LAZY, optional = false)
+    @JoinColumn(name = "movement_id", nullable = false)
     private Movement movement;
 
-    @Column
-    private int reps;
+    @Column(name = "order_index", nullable = false)
+    private int orderIndex = 0;
 
     @Column
-    private int volume;
+    private Integer reps;
 
-    @Column
-    private Unit unit;
+    @Column(precision = 10, scale = 2)
+    private BigDecimal volume;
 
-    public WorkoutBlockMovement() {}
+    @Enumerated(EnumType.STRING)
+    @Column(nullable = false, length = 32)
+    private Unit unit = Unit.NONE;
 
-    public WorkoutBlockMovement(Movement movement, int reps, int volume, Unit unit) {
-        log.debug("Creating WorkoutBlockMovement - movement={}, reps={}, volume={}, unit={}", 
-            movement != null ? movement.getName() : "NULL", reps, volume, unit);
-        this.movement = movement;
-        this.reps = reps;
-        this.volume = volume;
-        this.unit = unit;
-    }
+    @Column(length = 255)
+    private String notes;
 }

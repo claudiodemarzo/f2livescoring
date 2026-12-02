@@ -1,73 +1,91 @@
 package org.demarzo.f2livescoring.controller;
 
-import lombok.extern.slf4j.Slf4j;
-import org.demarzo.f2livescoring.dto.WorkoutDto;
-import org.demarzo.f2livescoring.model.Workout;
+import io.swagger.v3.oas.annotations.Operation;
+import io.swagger.v3.oas.annotations.tags.Tag;
+import jakarta.validation.Valid;
+import lombok.RequiredArgsConstructor;
+import org.demarzo.f2livescoring.dto.WorkoutDtos.*;
+import org.demarzo.f2livescoring.security.RequireRole;
+import org.demarzo.f2livescoring.security.Role;
 import org.demarzo.f2livescoring.service.WorkoutService;
-import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.*;
 
 import java.util.List;
-import java.util.Optional;
 
-
-@Slf4j
 @RestController
-@RequestMapping("workout")
+@RequestMapping("/api/v1/workouts")
+@RequiredArgsConstructor
+@Tag(name = "Workouts", description = "Multi-score workouts, blocks, movements, division cloning, reveal control, and competition cuts")
 public class WorkoutController {
-    @Autowired
-    private WorkoutService service;
+
+    private final WorkoutService workoutService;
 
     @GetMapping
-    private ResponseEntity<List<Workout>> getAllWorkouts() {
-        log.info("GET /workout - Fetching all workouts");
-        List<Workout> workouts = service.getAllWorkouts();
-        log.debug("Found {} workouts", workouts.size());
-        return ResponseEntity.ok(workouts);
+    @Operation(summary = "List workouts (drafts visible only to staff when includeDrafts=true)")
+    public ResponseEntity<List<WorkoutResponse>> findAll(
+            @RequestParam(required = false) Long divisionId,
+            @RequestParam(defaultValue = "false") boolean includeDrafts
+    ) {
+        return ResponseEntity.ok(workoutService.findAll(divisionId, includeDrafts));
     }
 
-    @GetMapping("{id}")
-    private ResponseEntity<Workout> getWorkout(@PathVariable long id) {
-        log.info("GET /workout/{} - Find workout by ID", id);
-        Optional<Workout> workoutOptional = service.findById(id);
-        if (workoutOptional.isEmpty()) {
-            log.warn("Workout with ID {} not found", id);
-        } else {
-            log.debug("Found workout: {}", workoutOptional.get().getName());
-        }
-        return workoutOptional.map(ResponseEntity::ok).orElseGet(() -> ResponseEntity.notFound().build());
+    @GetMapping("/{id}")
+    @Operation(summary = "Get workout with all blocks and movements by ID")
+    public ResponseEntity<WorkoutResponse> findById(@PathVariable Long id) {
+        return ResponseEntity.ok(workoutService.findById(id));
     }
 
     @PostMapping
-    private ResponseEntity<Workout> createWorkout(@RequestBody WorkoutDto workout) {
-        log.info("POST /workout - Creating new workout: {}", workout.getDivisionName());
-        try {
-            Workout newWorkout = service.createWorkoutByDto(workout);
-            log.info("Successfully created workout with ID {}", newWorkout.getId());
-            return ResponseEntity.status(HttpStatus.CREATED).body(newWorkout);
-        } catch (Exception e) {
-            log.error("Error creating workout: {}", workout.getDivisionName(), e);
-            throw e;
-        }
+    @RequireRole(Role.ADMIN)
+    @Operation(summary = "Create a workout with ordered scored/unscored blocks and movements")
+    public ResponseEntity<WorkoutResponse> create(@Valid @RequestBody WorkoutRequest request) {
+        return ResponseEntity.status(HttpStatus.CREATED).body(workoutService.create(request));
     }
 
-    @DeleteMapping("{id}")
-    private ResponseEntity<Boolean> deleteWorkout(@PathVariable long id) {
-        log.info("DELETE /workout/{} - Deleting workout", id);
-        try {
-            boolean deleted = service.deleteById(id);
-            if (deleted) {
-                log.info("Successfully deleted workout with ID {}", id);
-            } else {
-                log.warn("Workout with ID {} not found or already deleted", id);
-            }
-            return ResponseEntity.ok(deleted);
-        } catch (Exception e) {
-            log.error("Error deleting workout with ID {}", id, e);
-            throw e;
-        }
+    @PutMapping("/{id}")
+    @RequireRole(Role.ADMIN)
+    @Operation(summary = "Replace/update a workout and its blocks")
+    public ResponseEntity<WorkoutResponse> update(@PathVariable Long id, @Valid @RequestBody WorkoutRequest request) {
+        return ResponseEntity.ok(workoutService.update(id, request));
     }
 
+    @PatchMapping("/{id}/status")
+    @RequireRole(Role.ADMIN)
+    @Operation(summary = "Publish/archive a workout or toggle score reveal")
+    public ResponseEntity<WorkoutResponse> updateStatus(
+            @PathVariable Long id,
+            @RequestBody WorkoutStatusRequest request
+    ) {
+        return ResponseEntity.ok(workoutService.updateStatus(id, request));
+    }
+
+    @PostMapping("/{id}/clone")
+    @RequireRole(Role.ADMIN)
+    @Operation(summary = "Clone a workout (with all blocks and movements) to another division")
+    public ResponseEntity<WorkoutResponse> cloneToDivision(
+            @PathVariable Long id,
+            @Valid @RequestBody CloneWorkoutRequest request
+    ) {
+        return ResponseEntity.status(HttpStatus.CREATED).body(workoutService.cloneToDivision(id, request));
+    }
+
+    @PostMapping("/{id}/apply-cut")
+    @RequireRole(Role.ADMIN)
+    @Operation(summary = "Apply a competition cut after this workout: Top N advance, lower ranks are marked cut")
+    public ResponseEntity<ApplyCutResponse> applyCut(
+            @PathVariable Long id,
+            @Valid @RequestBody ApplyCutRequest request
+    ) {
+        return ResponseEntity.ok(workoutService.applyCut(id, request));
+    }
+
+    @DeleteMapping("/{id}")
+    @RequireRole(Role.ADMIN)
+    @Operation(summary = "Delete a workout")
+    public ResponseEntity<Void> delete(@PathVariable Long id) {
+        workoutService.delete(id);
+        return ResponseEntity.noContent().build();
+    }
 }

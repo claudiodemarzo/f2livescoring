@@ -1,0 +1,39 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: f2livescoring
+      POSTGRES_USER: ${POSTGRES_USER:-f2live}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-f2live}
+    ports:
+      - "5432:5432"
+    volumes:
+      - f2live_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-f2live} -d f2livescoring"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  f2livescoring:
+    build: .
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      SPRING_PROFILES_ACTIVE: postgres
+      SPRING_DATASOURCE_URL: jdbc:postgresql://postgres:5432/f2livescoring
+      SPRING_DATASOURCE_USERNAME: ${POSTGRES_USER:-f2live}
+      SPRING_DATASOURCE_PASSWORD: ${POSTGRES_PASSWORD:-f2live}
+      F2_SECURITY_ENABLED: ${F2_SECURITY_ENABLED:-true}
+      F2_ADMIN_KEY: ${F2_ADMIN_KEY:-change-me-admin-key}
+      F2_HEAD_JUDGE_KEY: ${F2_HEAD_JUDGE_KEY:-change-me-head-judge-key}
+      F2_JUDGE_KEY: ${F2_JUDGE_KEY:-change-me-judge-key}
+      F2_CORS_ALLOWED_ORIGINS: ${F2_CORS_ALLOWED_ORIGINS:-*}
+    ports:
+      - "8080:8080"
+
+volumes:
+  f2live_pgdata:

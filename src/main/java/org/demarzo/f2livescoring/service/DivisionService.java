@@ -1,77 +1,117 @@
 package org.demarzo.f2livescoring.service;
 
-import lombok.extern.slf4j.Slf4j;
-import org.demarzo.f2livescoring.dto.DivisionDto;
+import lombok.RequiredArgsConstructor;
+import org.demarzo.f2livescoring.dto.DivisionDtos.DivisionRequest;
+import org.demarzo.f2livescoring.dto.DivisionDtos.DivisionResponse;
+import org.demarzo.f2livescoring.exception.BadRequestException;
+import org.demarzo.f2livescoring.exception.ConflictException;
+import org.demarzo.f2livescoring.exception.ResourceNotFoundException;
 import org.demarzo.f2livescoring.model.Division;
+import org.demarzo.f2livescoring.model.GenderRule;
+import org.demarzo.f2livescoring.model.ParticipantStatus;
 import org.demarzo.f2livescoring.repository.DivisionRepository;
-import org.springframework.beans.factory.annotation.Autowired;
+import org.demarzo.f2livescoring.repository.ParticipantRepository;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
 
 import java.util.List;
-import java.util.Optional;
 
-@Slf4j
 @Service
+@RequiredArgsConstructor
 public class DivisionService {
-    @Autowired
-    private DivisionRepository divisionRepository;
 
-    public Division getOrCreateByName(String name) {
-        log.debug("getOrCreateByName - name={}", name);
-        Division division = divisionRepository.findByName(name);
-        if (division == null) {
-            log.info("Division not found - creating new division: {}", name);
-            division = new Division();
-            division.setName(name);
-            division = divisionRepository.save(division);
-            log.info("Successfully created division with id {}", division.getId());
-        } else {
-            log.debug("Found existing division: {} (id={})", division.getName(), division.getId());
-        }
-        return division;
+    private static final List<ParticipantStatus> COUNTED_STATUSES =
+            List.of(ParticipantStatus.PENDING, ParticipantStatus.APPROVED);
+
+    private final DivisionRepository divisionRepository;
+    private final ParticipantRepository participantRepository;
+
+    @Transactional(readOnly = true)
+    public List<DivisionResponse> findAll(boolean activeOnly) {
+        List<Division> divisions = activeOnly
+                ? divisionRepository.findAllByActiveTrueOrderByDisplayOrderAscNameAsc()
+                : divisionRepository.findAllByOrderByDisplayOrderAscNameAsc();
+        return divisions.stream().map(this::toResponse).toList();
     }
 
-    public Optional<Division> getById(long id) {
-        log.debug("Finding Division by id {}", id);
-        Optional<Division> division = divisionRepository.findById(id);
-        if (division.isPresent()) {
-            log.debug("Found division: {} (id={})", division.get().getName(), id);
-        } else {
-            log.debug("Division with id {} not found", id);
-        }
-        return division;
+    @Transactional(readOnly = true)
+    public DivisionResponse findById(Long id) {
+        return toResponse(getEntity(id));
     }
 
-    public void deleteById(long id) {
-        log.debug("Deleting Division by id {}", id);
-        Optional<Division> division = divisionRepository.findById(id);
-        if (division.isPresent()) {
-            divisionRepository.deleteById(id);
-            log.info("Successfully deleted division: {} (id={})", division.get().getName(), id);
-        } else {
-            log.warn("Division with id {} not found, cannot delete", id);
+    @Transactional
+    public DivisionResponse create(DivisionRequest req) {
+        String name = req.name().trim();
+        if (divisionRepository.findByNameIgnoreCase(name).isPresent()) {
+            throw new ConflictException("Division already exists: " + name);
+        }
+        validateAgeBounds(req.minAge(), req.maxAge());
+
+        Division division = new Division();
+        applyRequest(division, req);
+        return toResponse(divisionRepository.save(division));
+    }
+
+    @Transactional
+    public DivisionResponse update(Long id, DivisionRequest req) {
+        Division division = getEntity(id);
+        String name = req.name().trim();
+        divisionRepository.findByNameIgnoreCase(name)
+                .filter(existing -> !existing.getId().equals(id))
+                .ifPresent(existing -> {
+                    throw new ConflictException("Division already exists: " + name);
+                });
+        validateAgeBounds(req.minAge(), req.maxAge());
+
+        applyRequest(division, req);
+        return toResponse(divisionRepository.save(division));
+    }
+
+    @Transactional
+    public void delete(Long id) {
+        Division division = getEntity(id);
+        divisionRepository.delete(division);
+    }
+
+    public Division getEntity(Long id) {
+        return divisionRepository.findById(id)
+                .orElseThrow(() -> new ResourceNotFoundException("Division not found: " + id));
+    }
+
+    private void validateAgeBounds(Integer minAge, Integer maxAge) {
+        if (minAge != null && maxAge != null && minAge > maxAge) {
+            throw new BadRequestException("minAge cannot be greater than maxAge");
         }
     }
 
-    public List<Division> getAll() {
-        log.debug("Fetching all divisions");
-        List<Division> divisions = divisionRepository.findAll();
-        log.debug("Found {} divisions", divisions.size());
-        return divisions;
+    private void applyRequest(Division division, DivisionRequest req) {
+        division.setName(req.name().trim());
+        division.setDescription(req.description());
+        division.setTeamSize(req.teamSize() != null ? req.teamSize() : 1);
+        division.setGenderRule(req.genderRule() != null ? req.genderRule() : GenderRule.ANY);
+        division.setMinAge(req.minAge());
+        division.setMaxAge(req.maxAge());
+        division.setMaxParticipants(req.maxParticipants());
+        division.setScoringSystemOverride(req.scoringSystemOverride());
+        division.setDisplayOrder(req.displayOrder() != null ? req.displayOrder() : 0);
+        division.setActive(req.active() == null || req.active());
     }
 
-    public Division updateById(long id, DivisionDto division) {
-        log.debug("Updating Division id={} with name={}", id, division.getName());
-        Optional<Division> existing = divisionRepository.findById(id);
-        if (existing.isEmpty()) {
-            log.error("Division with id {} not found, cannot update", id);
-            throw new IllegalArgumentException("Division with id " + id + " not found");
-        }
-        Division div = existing.get();
-        String oldName = div.getName();
-        div.setName(division.getName());
-        Division updated = divisionRepository.save(div);
-        log.info("Successfully updated division - id={}, oldName={}, newName={}", id, oldName, division.getName());
-        return updated;
+    public DivisionResponse toResponse(Division division) {
+        long registered = participantRepository.countByDivisionIdAndStatusIn(division.getId(), COUNTED_STATUSES);
+        return new DivisionResponse(
+                division.getId(),
+                division.getName(),
+                division.getDescription(),
+                division.getTeamSize(),
+                division.getGenderRule(),
+                division.getMinAge(),
+                division.getMaxAge(),
+                division.getMaxParticipants(),
+                registered,
+                division.getScoringSystemOverride(),
+                division.getDisplayOrder(),
+                division.isActive()
+        );
     }
 }

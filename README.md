@@ -1,7 +1,101 @@
-# F2livescoring
-A FOSS, self-hostable Live Scoring solution for Functional Fitness events.
+# F2LiveScoring
 
-WIP
+A **FOSS (GPL-3.0), self-hostable Live Scoring & Competition Management backend** for Functional Fitness / CrossFit events — built as an open-source alternative to **Circle21** for single-event, local-box or arena deployments.
 
-Currently Working On: Backend - Model Definition and CRUD operations to base entities.
-Next up: Backend - WebSocket support and scoring interactions
+---
+
+## Key Features
+
+- **Zero-Config Self-Hosting & Production Ready**:
+  - Default **H2 file database** (`./data/f2livescoring`, PostgreSQL compatibility mode) — start with a single command and zero external dependencies.
+  - Ready-to-use **PostgreSQL profile**, `Dockerfile`, and `docker-compose.yml` for large competitions.
+  - **Flyway** schema migrations (`V1__init_schema.sql`) and **65 pre-seeded Functional Fitness movements** (`V2__seed_movements.sql`).
+- **Event Setup, Branding & Custom Registration**:
+  - Singleton event configuration (name, dates, location, rulebook, waiver, brand colors, logo).
+  - Configurable custom registration form fields (`TEXT`, `NUMBER`, `SELECT`, `BOOLEAN`, `DATE`).
+  - **Individual (`teamSize = 1`) and Team (`teamSize >= 2`) Divisions** with gender rules (`ANY`, `MALE`, `FEMALE`, `MIXED`), age bounds, spot capacity & waitlist.
+  - **QR Code Check-In** with built-in **PNG QR image generation** (`GET /api/v1/participants/{id}/qr`) and personalized athlete schedules (`GET /api/v1/participants/{id}/schedule`).
+- **Multi-Score Workouts & Cuts**:
+  - Ordered `WorkoutBlock`s (`AMRAP`, `EMOM`, `FOR_TIME`, `FOR_WEIGHT`, `LADDER`, `INTERVAL`, `REST`).
+  - Double, triple, or quadruple scoring per workout (e.g., `1A`, `1B`, `1C`, `1D`) with `TIME` (including `CAP + reps`), `REPS`, `WEIGHT`, `DISTANCE`, `CALORIES`, `WATTS`, `POINTS`, tiebreak times, and per-block point multipliers.
+  - One-click workout cloning across divisions, `DRAFT`/`PUBLISHED` reveal control, and competition **Cut/Finals** (`POST /api/v1/workouts/{id}/apply-cut`).
+- **Leaderboard Engine**:
+  - Configurable **Low-Point** (rank sum) and **High-Point** (custom point table or linear step) scoring systems per event or division.
+  - Tiebreak countback (most 1st places, then 2nds, ...) + last workout fallback, `CAP+reps`, `DNS`/`DNF`/`WD`/`DQ`, cut line preservation, and **Leaderboard Freeze / Score Reveal** for pre-podium suspense.
+- **Multi-Arena Heat Scheduling & Live Judging (STOMP WebSocket)**:
+  - Multi-floor `Arena` management + one-click **Automated Heat Generator** with `RANDOM`, `ALPHABETICAL`, `LEADERBOARD_ASC` (with CrossFit/Circle21 **center-lane seeding**), optional automatic **judge pairing**, manual lane swap, and **bulk schedule delay shift**.
+  - Server-authoritative **Heat Timer** (countdown, start, pause, resume, stop, reset) without client clock drift.
+  - Real-time **rep-by-rep Live Judging** over **STOMP WebSocket** (`/ws` & `/ws-sockjs`) pushing live lane rankings to spectators and broadcast overlays.
+- **Score Confirmation, Appeals & Audit Log**:
+  - Athlete score confirmation via 4-digit PIN, Head Judge validation & locking.
+  - Athlete protest/appeal workflow with atomic Head Judge score adjustments and immutable `ScoreAuditLog`.
+- **Broadcast / Live-Drop, Speaker Cards, Announcements & Judge Notes**:
+  - Aggregated **OBS/TV overlay API** + real-time `/topic/broadcast` scene switching (`LIVE_HEAT`, `UPCOMING_HEAT`, `FINISHED_HEAT`, `TOP_10_LEADERBOARD`, `DIVISION_LEADERS`, `SPONSOR_SLIDE`, `CUSTOM_SLIDE`).
+  - Enriched **Host / Speaker briefing** endpoint (`GET /api/v1/speaker/heat/{heatId}`) with athlete bios, PR highlights, division leader flags, and prior placements.
+  - Real-time **Announcements** (`/topic/announcements`) and private **Judge Notes** (`/topic/judge-notes`).
+- **CSV Import & Exports**:
+  - Bulk participant CSV import and CSV exports for participants, division leaderboards, workout scores, and printable heat sheets.
+- **Interactive OpenAPI / Swagger UI**:
+  - Available at `/swagger-ui.html` (OpenAPI spec at `/v3/api-docs`).
+
+---
+
+## Quick Start
+
+### 1. Local Box Mode (H2 file DB, zero dependencies)
+```bash
+mvn spring-boot:run
+```
+- API base URL: `http://localhost:8080/api/v1`
+- Swagger UI: `http://localhost:8080/swagger-ui.html`
+- WebSocket STOMP: `ws://localhost:8080/ws` (SockJS at `/ws-sockjs`)
+- H2 Console: `http://localhost:8080/h2-console`
+
+### 2. Docker Compose (PostgreSQL + Backend)
+```bash
+docker compose up --build
+```
+
+---
+
+## Lightweight LAN Authentication
+
+Pass the role key in either `X-API-Key: <key>` or `Authorization: Bearer <key>` (and optional `X-Judge-Code: <code-from-roster>` to attribute live judging & judge notes to a specific judge).
+
+| Environment Variable | Default (dev) | Role Capabilities |
+|---|---|---|
+| `F2_SECURITY_ENABLED` | `true` | Set to `false` to grant all requests `ADMIN` access on trusted local networks |
+| `F2_ADMIN_KEY` | `f2-admin-dev-key` | Full event configuration, divisions, workouts, heats, cuts, freeze, CSV import |
+| `F2_HEAD_JUDGE_KEY` | `f2-head-judge-dev-key` | Timer control, lane swaps, score validation/locking, appeal review, broadcast scenes, announcements |
+| `F2_JUDGE_KEY` | `f2-judge-dev-key` | QR check-in, live rep-by-rep judging, score submission, audit log read, private judge notes |
+| *(none)* | — | Public read-only access to event info, published workouts, schedule, leaderboard, overlay, announcements, QR PNG, plus public registration (when open) and athlete PIN score confirmation/appeals |
+
+---
+
+## WebSocket STOMP Protocol
+
+Connect to `/ws` (or SockJS `/ws-sockjs`) with optional STOMP `CONNECT` header `X-API-Key` and `X-Judge-Code`.
+
+### Inbound Destinations (`/app/...`)
+- `/app/heats/{heatId}/lanes/{laneNumber}/update` *(JUDGE+)* — Real-time rep/round/movement/no-rep/weight/finish updates
+- `/app/heats/{heatId}/timer` *(HEAD_JUDGE+)* — Timer action (`warmup`, `start`, `pause`, `resume`, `stop`, `complete`, `reset`)
+- `/app/judge-notes` *(JUDGE+)* — Post a private judge collaboration note
+
+### Outbound Topics (`/topic/...`)
+- `/topic/heats/{heatId}` — Server timer state + live lane progress + live heat rankings
+- `/topic/leaderboard/{divisionId}` — Updated division standings whenever scores change
+- `/topic/broadcast` — Live OBS/TV overlay payload on scene/ticker changes
+- `/topic/announcements` — New and updated event announcements
+- `/topic/judge-notes` *(JUDGE+)* — Real-time private judge notes
+
+---
+
+## Running Tests
+
+```bash
+mvn test
+```
+
+## License
+
+GNU General Public License v3.0 — see [LICENSE](LICENSE).

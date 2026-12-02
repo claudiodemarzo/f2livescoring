@@ -1,85 +1,97 @@
 package org.demarzo.f2livescoring.service;
 
-import lombok.extern.slf4j.Slf4j;
-import org.demarzo.f2livescoring.dto.MovementDto;
+import lombok.RequiredArgsConstructor;
+import org.demarzo.f2livescoring.dto.MovementDtos.MovementRequest;
+import org.demarzo.f2livescoring.dto.MovementDtos.MovementResponse;
+import org.demarzo.f2livescoring.exception.ConflictException;
+import org.demarzo.f2livescoring.exception.ResourceNotFoundException;
 import org.demarzo.f2livescoring.model.Movement;
+import org.demarzo.f2livescoring.model.MovementCategory;
+import org.demarzo.f2livescoring.model.Unit;
 import org.demarzo.f2livescoring.repository.MovementRepository;
-import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
 
 import java.util.List;
-import java.util.Optional;
 
 @Service
-@Slf4j
+@RequiredArgsConstructor
 public class MovementService {
 
-    @Autowired
-    private MovementRepository movementRepository;
+    private final MovementRepository movementRepository;
 
-    public List<Movement> getAllMovements() {
-        log.debug("Fetching all movements");
-        List<Movement> movements = movementRepository.findAll();
-        log.debug("Found {} movements", movements.size());
-        return movements;
+    @Transactional(readOnly = true)
+    public List<MovementResponse> findAll(MovementCategory category) {
+        List<Movement> list = category != null
+                ? movementRepository.findAllByCategoryOrderByNameAsc(category)
+                : movementRepository.findAllByOrderByCategoryAscNameAsc();
+        return list.stream().map(this::toResponse).toList();
     }
 
-    public Optional<Movement> getMovementById(long id) {
-        log.debug("Finding Movement by id {}", id);
-        Optional<Movement> movement = movementRepository.findById(id);
-        if (movement.isPresent()) {
-            log.debug("Found movement: {} (id={})", movement.get().getName(), id);
-        } else {
-            log.debug("Movement with id {} not found", id);
+    @Transactional(readOnly = true)
+    public List<MovementResponse> search(String query) {
+        if (query == null || query.isBlank()) {
+            return findAll(null);
         }
-        return movement;
+        return movementRepository.findMovementLooseMatchName(query.trim()).stream()
+                .map(this::toResponse)
+                .toList();
     }
 
-    public List<Movement> searchMovement(String query) {
-        log.debug("Searching movements with query: {}", query);
-        List<Movement> results = movementRepository.findMovementLooseMatchName(query);
-        log.debug("Found {} movements matching query: {}", results.size(), query);
-        return results;
+    @Transactional(readOnly = true)
+    public MovementResponse findById(Long id) {
+        return toResponse(getEntity(id));
     }
 
-    public Movement findOrCreateMovement(MovementDto movementDto) {
-        log.debug("Finding or creating movement: {}", movementDto.getName());
-        Movement movement = movementRepository.findMovementByName(movementDto.getName());
-        if (movement == null) {
-            log.info("Movement not found - creating new movement: {}", movementDto.getName());
-            movement = new Movement();
-            movement.setName(movementDto.getName());
-            movement = movementRepository.save(movement);
-            log.info("Successfully created movement with id {}", movement.getId());
-        } else {
-            log.debug("Found existing movement: {} (id={})", movement.getName(), movement.getId());
+    @Transactional
+    public MovementResponse create(MovementRequest req) {
+        String name = req.name().trim();
+        if (movementRepository.findByNameIgnoreCase(name).isPresent()) {
+            throw new ConflictException("Movement already exists: " + name);
         }
-        return movement;
+        Movement movement = new Movement();
+        applyRequest(movement, req);
+        return toResponse(movementRepository.save(movement));
     }
 
-    public void deleteMovementById(long id) {
-        log.debug("Deleting Movement by id {}", id);
-        Optional<Movement> movement = movementRepository.findById(id);
-        if (movement.isPresent()) {
-            movementRepository.deleteById(id);
-            log.info("Successfully deleted movement: {} (id={})", movement.get().getName(), id);
-        } else {
-            log.warn("Movement with id {} not found, cannot delete", id);
-        }
+    @Transactional
+    public MovementResponse update(Long id, MovementRequest req) {
+        Movement movement = getEntity(id);
+        String name = req.name().trim();
+        movementRepository.findByNameIgnoreCase(name)
+                .filter(existing -> !existing.getId().equals(id))
+                .ifPresent(existing -> {
+                    throw new ConflictException("Movement already exists: " + name);
+                });
+        applyRequest(movement, req);
+        return toResponse(movementRepository.save(movement));
     }
 
-    public Movement updateMovement(long id, MovementDto movementDto) {
-        log.debug("Updating Movement id={} with name={}", id, movementDto.getName());
-        Optional<Movement> optional = getMovementById(id);
-        if (optional.isEmpty()) {
-            log.error("Movement with id {} not found, cannot update", id);
-            throw new IllegalArgumentException("Movement with id " + id + " not found");
-        }
-        Movement movement = optional.get();
-        String oldName = movement.getName();
-        movement.setName(movementDto.getName());
-        Movement updated = movementRepository.save(movement);
-        log.info("Successfully updated movement - id={}, oldName={}, newName={}", id, oldName, movementDto.getName());
-        return updated;
+    @Transactional
+    public void delete(Long id) {
+        Movement movement = getEntity(id);
+        movementRepository.delete(movement);
+    }
+
+    public Movement getEntity(Long id) {
+        return movementRepository.findById(id)
+                .orElseThrow(() -> new ResourceNotFoundException("Movement not found: " + id));
+    }
+
+    private void applyRequest(Movement movement, MovementRequest req) {
+        movement.setName(req.name().trim());
+        movement.setCategory(req.category() != null ? req.category() : MovementCategory.OTHER);
+        movement.setStandardDescription(req.standardDescription());
+        movement.setDefaultUnit(req.defaultUnit() != null ? req.defaultUnit() : Unit.REPS);
+    }
+
+    public MovementResponse toResponse(Movement movement) {
+        return new MovementResponse(
+                movement.getId(),
+                movement.getName(),
+                movement.getCategory(),
+                movement.getStandardDescription(),
+                movement.getDefaultUnit()
+        );
     }
 }

@@ -1,0 +1,395 @@
+package org.demarzo.f2livescoring.service;
+
+import lombok.RequiredArgsConstructor;
+import org.demarzo.f2livescoring.dto.ParticipantDtos.*;
+import org.demarzo.f2livescoring.exception.BadRequestException;
+import org.demarzo.f2livescoring.exception.ConflictException;
+import org.demarzo.f2livescoring.exception.ResourceNotFoundException;
+import org.demarzo.f2livescoring.model.*;
+import org.demarzo.f2livescoring.repository.DivisionRepository;
+import org.demarzo.f2livescoring.repository.HeatLaneRepository;
+import org.demarzo.f2livescoring.repository.ParticipantRepository;
+import org.demarzo.f2livescoring.security.AuthContext;
+import org.demarzo.f2livescoring.security.Role;
+import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
+
+import java.security.SecureRandom;
+import java.time.Instant;
+import java.time.LocalDate;
+import java.time.Period;
+import java.util.*;
+
+@Service
+@RequiredArgsConstructor
+public class ParticipantService {
+
+    private static final SecureRandom RANDOM = new SecureRandom();
+    private static final List<ParticipantStatus> CAPACITY_STATUSES = List.of(
+            ParticipantStatus.PENDING, ParticipantStatus.APPROVED
+    );
+
+    private final ParticipantRepository participantRepository;
+    private final DivisionRepository divisionRepository;
+    private final AthleteService athleteService;
+    private final EventConfigService eventConfigService;
+    private final HeatLaneRepository heatLaneRepository;
+    private final LeaderboardService leaderboardService;
+    private final JsonHelper jsonHelper;
+
+    @Transactional(readOnly = true)
+    public List<ParticipantResponse> findAll(Long divisionId, ParticipantStatus status, Boolean checkedIn) {
+        List<Participant> list = divisionId != null
+                ? participantRepository.findAllByDivisionIdWithMembers(divisionId)
+                : participantRepository.findAll();
+        boolean includePrivatePin = AuthContext.current().atLeast(Role.JUDGE);
+        return list.stream()
+                .filter(p -> status == null || p.getStatus() == status)
+                .filter(p -> checkedIn == null || p.isCheckedIn() == checkedIn)
+                .map(p -> toResponse(p, includePrivatePin))
+                .toList();
+    }
+
+    @Transactional(readOnly = true)
+    public ParticipantResponse findById(Long id) {
+        Participant p = getEntityWithMembers(id);
+        return toResponse(p, AuthContext.current().atLeast(Role.JUDGE));
+    }
+
+    @Transactional(readOnly = true)
+    public ParticipantResponse findByCheckInCode(String code) {
+        Participant p = participantRepository.findByCheckInCodeIgnoreCase(code.trim())
+                .orElseThrow(() -> new ResourceNotFoundException("Participant not found for check-in code: " + code));
+        return toResponse(p, true);
+    }
+
+    @Transactional
+    public ParticipantResponse register(RegisterParticipantRequest req) {
+        EventConfig config = eventConfigService.getOrCreateEntity();
+        boolean isStaff = AuthContext.current().atLeast(Role.ADMIN);
+
+        if (!isStaff && !config.isRegistrationOpen()) {
+            throw new BadRequestException("Event registration is currently closed");
+        }
+
+        Division division = divisionRepository.findById(req.divisionId())
+                .orElseThrow(() -> new ResourceNotFoundException("Division not found: " + req.divisionId()));
+        if (!division.isActive() && !isStaff) {
+            throw new BadRequestException("Division is not active: " + division.getName());
+        }
+
+        if (!isStaff && config.getWaiverText() != null && !config.getWaiverText().isBlank() && !Boolean.TRUE.equals(req.waiverAccepted())) {
+            throw new BadRequestException("Waiver acceptance is required to register");
+        }
+
+        validateCustomFields(req.customFields());
+
+        // Resolve athletes / team members
+        List<MemberInput> memberInputs = req.members() != null ? req.members() : List.of();
+        if (memberInputs.isEmpty() && (req.displayName() == null || req.displayName().isBlank())) {
+            throw new BadRequestException("Either members or displayName must be provided");
+        }
+        if (!memberInputs.isEmpty() && memberInputs.size() != division.getTeamSize()) {
+            throw new BadRequestException("Division '" + division.getName() + "' requires exactly " + division.getTeamSize() + " member(s), got " + memberInputs.size());
+        }
+
+        List<Athlete> resolvedAthletes = new ArrayList<>();
+        List<Boolean> captainFlags = new ArrayList<>();
+        for (int i = 0; i < memberInputs.size(); i++) {
+            MemberInput mi = memberInputs.get(i);
+            Athlete athlete;
+            if (mi.athleteId() != null) {
+                athlete = athleteService.getEntity(mi.athleteId());
+            } else if (mi.newAthlete() != null) {
+                athlete = athleteService.createEntity(mi.newAthlete());
+            } else {
+                throw new BadRequestException("Each member must specify either athleteId or newAthlete");
+            }
+            resolvedAthletes.add(athlete);
+            captainFlags.add(mi.captain() != null ? mi.captain() : (i == 0));
+        }
+
+        if (!resolvedAthletes.isEmpty()) {
+            validateDivisionEligibility(division, resolvedAthletes);
+        }
+
+        ParticipantStatus initialStatus = ParticipantStatus.APPROVED;
+        if (division.getMaxParticipants() != null) {
+            long currentCount = participantRepository.countByDivisionIdAndStatusIn(division.getId(), CAPACITY_STATUSES);
+            if (currentCount >= division.getMaxParticipants()) {
+                initialStatus = ParticipantStatus.WAITLISTED;
+            }
+        }
+
+        Participant participant = new Participant();
+        participant.setDivision(division);
+
+        String displayName = (req.displayName() != null && !req.displayName().isBlank())
+                ? req.displayName().trim()
+                : (!resolvedAthletes.isEmpty() ? resolvedAthletes.get(0).getFullName().trim() : "Unnamed");
+        participant.setDisplayName(displayName);
+
+        Integer bibNumber = req.bibNumber();
+        if (bibNumber == null) {
+            Integer maxBib = participantRepository.findMaxBibNumberByDivisionId(division.getId());
+            bibNumber = (maxBib != null ? maxBib : 0) + 1;
+        }
+        participant.setBibNumber(bibNumber);
+
+        String boxClub = req.boxClub();
+        if ((boxClub == null || boxClub.isBlank()) && !resolvedAthletes.isEmpty()) {
+            boxClub = resolvedAthletes.get(0).getBoxClub();
+        }
+        participant.setBoxClub(boxClub);
+
+        String country = req.country();
+        if ((country == null || country.isBlank()) && !resolvedAthletes.isEmpty()) {
+            country = resolvedAthletes.get(0).getCountry();
+        }
+        participant.setCountry(country);
+
+        participant.setStatus(initialStatus);
+        boolean waiver = Boolean.TRUE.equals(req.waiverAccepted());
+        participant.setWaiverAccepted(waiver);
+        participant.setWaiverAcceptedAt(waiver ? Instant.now() : null);
+        participant.setCustomFieldsJson(req.customFields() != null ? jsonHelper.toJson(req.customFields()) : null);
+        participant.setCheckInCode(generateUniqueCheckInCode());
+        participant.setConfirmationPin(generateConfirmationPin());
+        participant.setRegisteredAt(Instant.now());
+
+        for (int i = 0; i < resolvedAthletes.size(); i++) {
+            participant.addMember(resolvedAthletes.get(i), captainFlags.get(i), i);
+        }
+
+        Participant saved = participantRepository.save(participant);
+        // Return confirmationPin on registration so the registering athlete/admin receives it
+        return toResponse(saved, true);
+    }
+
+    @Transactional
+    public ParticipantResponse update(Long id, UpdateParticipantRequest req) {
+        Participant participant = getEntityWithMembers(id);
+
+        if (req.divisionId() != null && !req.divisionId().equals(participant.getDivision().getId())) {
+            Division newDivision = divisionRepository.findById(req.divisionId())
+                    .orElseThrow(() -> new ResourceNotFoundException("Division not found: " + req.divisionId()));
+            participant.setDivision(newDivision);
+        }
+        if (req.displayName() != null && !req.displayName().isBlank()) {
+            participant.setDisplayName(req.displayName().trim());
+        }
+        if (req.bibNumber() != null) {
+            participant.setBibNumber(req.bibNumber());
+        }
+        if (req.boxClub() != null) {
+            participant.setBoxClub(req.boxClub());
+        }
+        if (req.country() != null) {
+            participant.setCountry(req.country());
+        }
+        if (req.status() != null) {
+            participant.setStatus(req.status());
+        }
+        if (req.waiverAccepted() != null) {
+            participant.setWaiverAccepted(req.waiverAccepted());
+            if (req.waiverAccepted() && participant.getWaiverAcceptedAt() == null) {
+                participant.setWaiverAcceptedAt(Instant.now());
+            }
+        }
+        if (req.customFields() != null) {
+            participant.setCustomFieldsJson(jsonHelper.toJson(req.customFields()));
+        }
+        if (req.cutAfterEventNumber() != null) {
+            participant.setCutAfterEventNumber(req.cutAfterEventNumber() <= 0 ? null : req.cutAfterEventNumber());
+        }
+
+        return toResponse(participantRepository.save(participant), true);
+    }
+
+    @Transactional
+    public ParticipantResponse checkIn(CheckInRequest req) {
+        Participant participant;
+        if (req.checkInCode() != null && !req.checkInCode().isBlank()) {
+            participant = participantRepository.findByCheckInCodeIgnoreCase(req.checkInCode().trim())
+                    .orElseThrow(() -> new ResourceNotFoundException("Participant not found for check-in code: " + req.checkInCode()));
+        } else if (req.participantId() != null) {
+            participant = getEntityWithMembers(req.participantId());
+        } else {
+            throw new BadRequestException("Either checkInCode or participantId must be provided");
+        }
+
+        if (participant.getStatus() == ParticipantStatus.DISQUALIFIED || participant.getStatus() == ParticipantStatus.WITHDRAWN) {
+            throw new ConflictException("Cannot check in participant with status " + participant.getStatus());
+        }
+        participant.setCheckedIn(true);
+        if (participant.getCheckedInAt() == null) {
+            participant.setCheckedInAt(Instant.now());
+        }
+        return toResponse(participantRepository.save(participant), true);
+    }
+
+    @Transactional
+    public ParticipantResponse undoCheckIn(Long id) {
+        Participant participant = getEntityWithMembers(id);
+        participant.setCheckedIn(false);
+        participant.setCheckedInAt(null);
+        return toResponse(participantRepository.save(participant), true);
+    }
+
+    @Transactional(readOnly = true)
+    public ParticipantScheduleResponse getPersonalSchedule(Long participantId) {
+        Participant participant = getEntityWithMembers(participantId);
+        List<HeatLane> lanes = heatLaneRepository.findAllByParticipantIdOrderByHeatScheduledStartTimeAsc(participantId);
+        List<ScheduledHeatItem> items = lanes.stream().map(lane -> {
+            Heat heat = lane.getHeat();
+            Workout workout = heat.getWorkout();
+            Arena arena = heat.getArena();
+            return new ScheduledHeatItem(
+                    heat.getId(),
+                    heat.getHeatNumber(),
+                    heat.getName(),
+                    workout.getId(),
+                    workout.getEventNumber(),
+                    workout.getName(),
+                    arena.getId(),
+                    arena.getName(),
+                    lane.getLaneNumber(),
+                    lane.getJudge() != null ? lane.getJudge().getFullName() : null,
+                    heat.getScheduledStartTime(),
+                    heat.getDurationMinutes(),
+                    heat.getStatus()
+            );
+        }).toList();
+
+        boolean staff = AuthContext.current().atLeast(Role.JUDGE);
+        Integer rank = leaderboardService.findParticipantRank(participant.getDivision().getId(), participantId, staff);
+
+        return new ParticipantScheduleResponse(
+                participant.getId(),
+                participant.getDisplayName(),
+                participant.getDivision().getId(),
+                participant.getDivision().getName(),
+                participant.getBibNumber(),
+                participant.isCheckedIn(),
+                participant.getCheckInCode(),
+                rank,
+                items
+        );
+    }
+
+    @Transactional
+    public void delete(Long id) {
+        Participant participant = getEntity(id);
+        participantRepository.delete(participant);
+    }
+
+    public Participant getEntity(Long id) {
+        return participantRepository.findById(id)
+                .orElseThrow(() -> new ResourceNotFoundException("Participant not found: " + id));
+    }
+
+    public Participant getEntityWithMembers(Long id) {
+        return participantRepository.findByIdWithMembers(id)
+                .orElseThrow(() -> new ResourceNotFoundException("Participant not found: " + id));
+    }
+
+    private void validateCustomFields(Map<String, Object> submitted) {
+        List<CustomRegistrationField> activeFields = eventConfigService.getActiveCustomFieldEntities();
+        Map<String, Object> values = submitted != null ? submitted : Collections.emptyMap();
+        for (CustomRegistrationField field : activeFields) {
+            Object val = values.get(field.getFieldKey());
+            if (field.isRequired() && (val == null || val.toString().isBlank())) {
+                throw new BadRequestException("Missing required registration field: " + field.getLabel() + " (" + field.getFieldKey() + ")");
+            }
+            if (val != null && field.getFieldType() == CustomFieldType.SELECT) {
+                List<String> options = jsonHelper.toStringList(field.getOptionsJson());
+                if (!options.isEmpty() && !options.contains(val.toString())) {
+                    throw new BadRequestException("Invalid value for field '" + field.getFieldKey() + "'. Allowed: " + options);
+                }
+            }
+        }
+    }
+
+    private void validateDivisionEligibility(Division division, List<Athlete> athletes) {
+        GenderRule rule = division.getGenderRule();
+        if (rule == GenderRule.MALE) {
+            boolean invalid = athletes.stream().anyMatch(a -> a.getGender() != null && a.getGender() != Gender.MALE);
+            if (invalid) {
+                throw new BadRequestException("Division '" + division.getName() + "' is restricted to MALE athletes");
+            }
+        } else if (rule == GenderRule.FEMALE) {
+            boolean invalid = athletes.stream().anyMatch(a -> a.getGender() != null && a.getGender() != Gender.FEMALE);
+            if (invalid) {
+                throw new BadRequestException("Division '" + division.getName() + "' is restricted to FEMALE athletes");
+            }
+        } else if (rule == GenderRule.MIXED && athletes.size() >= 2) {
+            boolean hasMale = athletes.stream().anyMatch(a -> a.getGender() == Gender.MALE);
+            boolean hasFemale = athletes.stream().anyMatch(a -> a.getGender() == Gender.FEMALE);
+            boolean allSpecified = athletes.stream().allMatch(a -> a.getGender() != null);
+            if (allSpecified && !(hasMale && hasFemale)) {
+                throw new BadRequestException("Division '" + division.getName() + "' requires MIXED gender team composition");
+            }
+        }
+
+        if (division.getMinAge() != null || division.getMaxAge() != null) {
+            LocalDate today = LocalDate.now();
+            for (Athlete a : athletes) {
+                if (a.getDateOfBirth() != null) {
+                    int age = Period.between(a.getDateOfBirth(), today).getYears();
+                    if (division.getMinAge() != null && age < division.getMinAge()) {
+                        throw new BadRequestException("Athlete " + a.getFullName() + " does not meet minimum age " + division.getMinAge());
+                    }
+                    if (division.getMaxAge() != null && age > division.getMaxAge()) {
+                        throw new BadRequestException("Athlete " + a.getFullName() + " exceeds maximum age " + division.getMaxAge());
+                    }
+                }
+            }
+        }
+    }
+
+    private String generateUniqueCheckInCode() {
+        String code;
+        do {
+            code = "F2-" + UUID.randomUUID().toString().substring(0, 8).toUpperCase(Locale.ROOT);
+        } while (participantRepository.findByCheckInCodeIgnoreCase(code).isPresent());
+        return code;
+    }
+
+    private String generateConfirmationPin() {
+        return String.format("%04d", RANDOM.nextInt(10000));
+    }
+
+    public ParticipantResponse toResponse(Participant p, boolean includePin) {
+        List<ParticipantMemberResponse> memberResponses = p.getMembers().stream()
+                .map(m -> new ParticipantMemberResponse(
+                        m.getAthlete().getId(),
+                        m.getAthlete().getFullName().trim(),
+                        m.getAthlete().getBoxClub(),
+                        m.getAthlete().getCountry(),
+                        m.isCaptain(),
+                        m.getMemberOrder()
+                ))
+                .toList();
+
+        return new ParticipantResponse(
+                p.getId(),
+                p.getDivision().getId(),
+                p.getDivision().getName(),
+                p.getDisplayName(),
+                p.getBibNumber(),
+                p.getBoxClub(),
+                p.getCountry(),
+                p.getStatus(),
+                p.isWaiverAccepted(),
+                p.getWaiverAcceptedAt(),
+                jsonHelper.toObjectMap(p.getCustomFieldsJson()),
+                p.getCheckInCode(),
+                p.isCheckedIn(),
+                p.getCheckedInAt(),
+                includePin ? p.getConfirmationPin() : null,
+                p.getCutAfterEventNumber(),
+                p.getRegisteredAt(),
+                memberResponses
+        );
+    }
+}

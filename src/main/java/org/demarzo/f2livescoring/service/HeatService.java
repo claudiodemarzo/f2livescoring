@@ -1,0 +1,598 @@
+package org.demarzo.f2livescoring.service;
+
+import lombok.RequiredArgsConstructor;
+import lombok.extern.slf4j.Slf4j;
+import org.demarzo.f2livescoring.dto.HeatDtos.*;
+import org.demarzo.f2livescoring.dto.LeaderboardDtos.DivisionLeaderboardResponse;
+import org.demarzo.f2livescoring.dto.LeaderboardDtos.LeaderboardRow;
+import org.demarzo.f2livescoring.exception.BadRequestException;
+import org.demarzo.f2livescoring.exception.ConflictException;
+import org.demarzo.f2livescoring.exception.ResourceNotFoundException;
+import org.demarzo.f2livescoring.model.*;
+import org.demarzo.f2livescoring.repository.*;
+import org.springframework.messaging.simp.SimpMessagingTemplate;
+import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
+
+import java.math.BigDecimal;
+import java.time.Duration;
+import java.time.Instant;
+import java.time.LocalDateTime;
+import java.util.*;
+
+@Slf4j
+@Service
+@RequiredArgsConstructor
+public class HeatService {
+
+    private final HeatRepository heatRepository;
+    private final HeatLaneRepository heatLaneRepository;
+    private final WorkoutRepository workoutRepository;
+    private final ArenaRepository arenaRepository;
+    private final ParticipantRepository participantRepository;
+    private final JudgeRepository judgeRepository;
+    private final LeaderboardService leaderboardService;
+    private final SimpMessagingTemplate messagingTemplate;
+
+    @Transactional(readOnly = true)
+    public List<HeatResponse> findAll(Long workoutId, Long arenaId, Long divisionId) {
+        List<Heat> heats;
+        if (workoutId != null) {
+            heats = heatRepository.findAllByWorkoutIdOrderByHeatNumberAsc(workoutId);
+        } else if (arenaId != null) {
+            heats = heatRepository.findAllByArenaIdOrderByScheduledStartTimeAscHeatNumberAsc(arenaId);
+        } else if (divisionId != null) {
+            heats = heatRepository.findAllByWorkoutDivisionIdOrderByScheduledStartTimeAscHeatNumberAsc(divisionId);
+        } else {
+            heats = heatRepository.findAllByOrderByScheduledStartTimeAscHeatNumberAsc();
+        }
+        return heats.stream().map(this::toResponse).toList();
+    }
+
+    @Transactional(readOnly = true)
+    public HeatResponse findById(Long id) {
+        return toResponse(getDetailedEntity(id));
+    }
+
+    @Transactional
+    public HeatResponse create(HeatRequest req) {
+        Workout workout = workoutRepository.findById(req.workoutId())
+                .orElseThrow(() -> new ResourceNotFoundException("Workout not found: " + req.workoutId()));
+        Arena arena = arenaRepository.findById(req.arenaId())
+                .orElseThrow(() -> new ResourceNotFoundException("Arena not found: " + req.arenaId()));
+
+        List<Heat> existing = heatRepository.findAllByWorkoutIdOrderByHeatNumberAsc(workout.getId());
+        int heatNumber = req.heatNumber() != null ? req.heatNumber() : existing.size() + 1;
+
+        Heat heat = new Heat();
+        heat.setWorkout(workout);
+        heat.setArena(arena);
+        heat.setHeatNumber(heatNumber);
+        heat.setName(req.name() != null && !req.name().isBlank()
+                ? req.name().trim()
+                : "Heat " + heatNumber + " - " + workout.getDivision().getName());
+        heat.setScheduledStartTime(req.scheduledStartTime());
+        heat.setDurationMinutes(req.durationMinutes() != null ? req.durationMinutes() : workout.estimateDurationMinutes());
+        heat.setCountdownSeconds(req.countdownSeconds() != null ? req.countdownSeconds() : 10);
+        heat.setStatus(HeatStatus.SCHEDULED);
+
+        for (int laneNum = 1; laneNum <= arena.getLaneCount(); laneNum++) {
+            HeatLane lane = new HeatLane();
+            lane.setLaneNumber(laneNum);
+            lane.setLiveStatus(LaneLiveStatus.WAITING);
+            heat.addLane(lane);
+        }
+
+        return toResponse(heatRepository.save(heat));
+    }
+
+    @Transactional
+    public HeatResponse update(Long id, HeatRequest req) {
+        Heat heat = getDetailedEntity(id);
+        if (req.arenaId() != null && !req.arenaId().equals(heat.getArena().getId())) {
+            Arena arena = arenaRepository.findById(req.arenaId())
+                    .orElseThrow(() -> new ResourceNotFoundException("Arena not found: " + req.arenaId()));
+            heat.setArena(arena);
+        }
+        if (req.heatNumber() != null) {
+            heat.setHeatNumber(req.heatNumber());
+        }
+        if (req.name() != null && !req.name().isBlank()) {
+            heat.setName(req.name().trim());
+        }
+        if (req.scheduledStartTime() != null) {
+            heat.setScheduledStartTime(req.scheduledStartTime());
+        }
+        if (req.durationMinutes() != null) {
+            heat.setDurationMinutes(req.durationMinutes());
+        }
+        if (req.countdownSeconds() != null) {
+            heat.setCountdownSeconds(req.countdownSeconds());
+        }
+        return toResponse(heatRepository.save(heat));
+    }
+
+    @Transactional
+    public void delete(Long id) {
+        Heat heat = getEntity(id);
+        heatRepository.delete(heat);
+    }
+
+    /**
+     * One-click automatic Heat generator supporting multi-arena lanes,
+     * leaderboard-based seeding, center-lane placement, and optional judge auto-pairing.
+     */
+    @Transactional
+    public List<HeatResponse> generateHeats(GenerateHeatsRequest req) {
+        Workout workout = workoutRepository.findById(req.workoutId())
+                .orElseThrow(() -> new ResourceNotFoundException("Workout not found: " + req.workoutId()));
+        Arena arena = arenaRepository.findById(req.arenaId())
+                .orElseThrow(() -> new ResourceNotFoundException("Arena not found: " + req.arenaId()));
+
+        if (Boolean.TRUE.equals(req.replaceExisting())) {
+            List<Heat> oldHeats = heatRepository.findAllByWorkoutIdOrderByHeatNumberAsc(workout.getId());
+            boolean anyActive = oldHeats.stream().anyMatch(h -> h.getStatus() != HeatStatus.SCHEDULED);
+            if (anyActive) {
+                throw new ConflictException("Cannot replace heats because one or more heats have already started");
+            }
+            heatRepository.deleteAll(oldHeats);
+            heatRepository.flush();
+        }
+
+        int lanesPerHeat = req.lanesPerHeat() != null
+                ? Math.min(req.lanesPerHeat(), arena.getLaneCount())
+                : arena.getLaneCount();
+        if (lanesPerHeat < 1) {
+            throw new BadRequestException("lanesPerHeat must be at least 1");
+        }
+
+        boolean onlyCheckedIn = Boolean.TRUE.equals(req.onlyCheckedIn());
+        List<Participant> eligible = new ArrayList<>(participantRepository
+                .findAllByDivisionIdAndStatusOrderByBibNumberAscDisplayNameAsc(workout.getDivision().getId(), ParticipantStatus.APPROVED)
+                .stream()
+                .filter(p -> p.getCutAfterEventNumber() == null || p.getCutAfterEventNumber() >= workout.getEventNumber())
+                .filter(p -> !onlyCheckedIn || p.isCheckedIn())
+                .toList());
+
+        if (eligible.isEmpty()) {
+            throw new BadRequestException("No eligible participants found in division '" + workout.getDivision().getName() + "'");
+        }
+
+        SeedingStrategy strategy = req.seedingStrategy() != null ? req.seedingStrategy() : SeedingStrategy.LEADERBOARD_ASC;
+        List<Participant> ordered = orderParticipants(eligible, workout.getDivision().getId(), strategy);
+
+        int durationMinutes = req.durationMinutes() != null ? req.durationMinutes() : workout.estimateDurationMinutes();
+        int changeoverMinutes = req.changeoverMinutes() != null ? req.changeoverMinutes() : 5;
+        boolean centerLane = req.centerLaneSeeding() == null || req.centerLaneSeeding();
+        boolean autoJudges = Boolean.TRUE.equals(req.autoAssignJudges());
+
+        List<Judge> availableJudges = autoJudges ? judgeRepository.findAllByActiveTrueOrderBySurnameAscNameAsc() : List.of();
+        int existingCount = heatRepository.findAllByWorkoutIdOrderByHeatNumberAsc(workout.getId()).size();
+
+        int numHeats = (int) Math.ceil((double) ordered.size() / lanesPerHeat);
+        List<Heat> created = new ArrayList<>();
+        LocalDateTime cursorTime = req.firstHeatStartTime();
+
+        // Partition participants into heats; for LEADERBOARD_ASC, lowest ranks go in Heat 1, top ranks in final Heat
+        for (int hIdx = 0; hIdx < numHeats; hIdx++) {
+            int start = hIdx * lanesPerHeat;
+            int end = Math.min(start + lanesPerHeat, ordered.size());
+            List<Participant> heatBatch = new ArrayList<>(ordered.subList(start, end));
+
+            // For center-lane placement, sort batch best-first so the #1 seed of this heat lands in the center lane
+            if (strategy == SeedingStrategy.LEADERBOARD_ASC) {
+                Collections.reverse(heatBatch);
+            }
+
+            int heatNumber = existingCount + hIdx + 1;
+            Heat heat = new Heat();
+            heat.setWorkout(workout);
+            heat.setArena(arena);
+            heat.setHeatNumber(heatNumber);
+            heat.setName("Heat " + heatNumber + " - " + workout.getDivision().getName());
+            heat.setScheduledStartTime(cursorTime);
+            heat.setDurationMinutes(durationMinutes);
+            heat.setCountdownSeconds(10);
+            heat.setStatus(HeatStatus.SCHEDULED);
+
+            List<Integer> lanePlacementOrder = centerLane
+                    ? computeCenterLaneOrder(lanesPerHeat)
+                    : sequentialLaneOrder(lanesPerHeat);
+
+            Map<Integer, Participant> participantByLane = new HashMap<>();
+            for (int i = 0; i < heatBatch.size(); i++) {
+                participantByLane.put(lanePlacementOrder.get(i), heatBatch.get(i));
+            }
+
+            int judgeIdx = 0;
+            for (int laneNum = 1; laneNum <= lanesPerHeat; laneNum++) {
+                HeatLane lane = new HeatLane();
+                lane.setLaneNumber(laneNum);
+                lane.setLiveStatus(LaneLiveStatus.WAITING);
+                Participant assigned = participantByLane.get(laneNum);
+                lane.setParticipant(assigned);
+                if (assigned != null && !availableJudges.isEmpty()) {
+                    lane.setJudge(availableJudges.get(judgeIdx % availableJudges.size()));
+                    judgeIdx++;
+                }
+                heat.addLane(lane);
+            }
+
+            created.add(heatRepository.save(heat));
+            cursorTime = cursorTime.plusMinutes(durationMinutes + changeoverMinutes);
+        }
+
+        return created.stream().map(this::toResponse).toList();
+    }
+
+    @Transactional
+    public List<HeatResponse> shiftSchedule(ShiftScheduleRequest req) {
+        List<Heat> targets;
+        if (req.heatIds() != null && !req.heatIds().isEmpty()) {
+            targets = heatRepository.findAllById(req.heatIds());
+        } else if (req.workoutId() != null) {
+            targets = heatRepository.findAllByWorkoutIdOrderByHeatNumberAsc(req.workoutId());
+        } else if (req.arenaId() != null) {
+            targets = heatRepository.findAllByArenaIdOrderByScheduledStartTimeAscHeatNumberAsc(req.arenaId());
+        } else {
+            targets = heatRepository.findAllByOrderByScheduledStartTimeAscHeatNumberAsc();
+        }
+
+        for (Heat heat : targets) {
+            if (heat.getScheduledStartTime() != null) {
+                heat.setScheduledStartTime(heat.getScheduledStartTime().plusMinutes(req.shiftMinutes()));
+            }
+        }
+        return heatRepository.saveAll(targets).stream().map(this::toResponse).toList();
+    }
+
+    @Transactional
+    public HeatResponse assignLane(Long heatId, int laneNumber, AssignLaneRequest req) {
+        Heat heat = getDetailedEntity(heatId);
+        HeatLane lane = heat.getLanes().stream()
+                .filter(l -> l.getLaneNumber() == laneNumber)
+                .findFirst()
+                .orElseGet(() -> {
+                    HeatLane nl = new HeatLane();
+                    nl.setLaneNumber(laneNumber);
+                    nl.setLiveStatus(LaneLiveStatus.WAITING);
+                    heat.addLane(nl);
+                    return nl;
+                });
+
+        if (req.participantId() != null) {
+            Participant participant = participantRepository.findById(req.participantId())
+                    .orElseThrow(() -> new ResourceNotFoundException("Participant not found: " + req.participantId()));
+            if (!participant.getDivision().getId().equals(heat.getWorkout().getDivision().getId())) {
+                throw new BadRequestException("Participant division does not match heat workout division");
+            }
+            lane.setParticipant(participant);
+        } else {
+            lane.setParticipant(null);
+        }
+
+        if (req.judgeId() != null) {
+            Judge judge = judgeRepository.findById(req.judgeId())
+                    .orElseThrow(() -> new ResourceNotFoundException("Judge not found: " + req.judgeId()));
+            lane.setJudge(judge);
+        } else {
+            lane.setJudge(null);
+        }
+
+        Heat saved = heatRepository.save(heat);
+        HeatResponse response = toResponse(saved);
+        broadcastHeatUpdate(response);
+        return response;
+    }
+
+    @Transactional
+    public List<HeatResponse> swapLanes(SwapLanesRequest req) {
+        HeatLane source = heatLaneRepository.findByHeatIdAndLaneNumber(req.sourceHeatId(), req.sourceLaneNumber())
+                .orElseThrow(() -> new ResourceNotFoundException("Source lane not found: heat=" + req.sourceHeatId() + ", lane=" + req.sourceLaneNumber()));
+        HeatLane target = heatLaneRepository.findByHeatIdAndLaneNumber(req.targetHeatId(), req.targetLaneNumber())
+                .orElseThrow(() -> new ResourceNotFoundException("Target lane not found: heat=" + req.targetHeatId() + ", lane=" + req.targetLaneNumber()));
+
+        Participant tempParticipant = source.getParticipant();
+        source.setParticipant(target.getParticipant());
+        target.setParticipant(tempParticipant);
+
+        heatLaneRepository.save(source);
+        heatLaneRepository.save(target);
+
+        HeatResponse srcResp = toResponse(getDetailedEntity(req.sourceHeatId()));
+        broadcastHeatUpdate(srcResp);
+        if (req.sourceHeatId().equals(req.targetHeatId())) {
+            return List.of(srcResp);
+        }
+        HeatResponse tgtResp = toResponse(getDetailedEntity(req.targetHeatId()));
+        broadcastHeatUpdate(tgtResp);
+        return List.of(srcResp, tgtResp);
+    }
+
+    @Transactional
+    public HeatResponse controlTimer(Long heatId, String action, Integer countdownOverride) {
+        Heat heat = getDetailedEntity(heatId);
+        Instant now = Instant.now();
+        String normalized = action != null ? action.trim().toLowerCase(Locale.ROOT) : "";
+
+        switch (normalized) {
+            case "warmup" -> {
+                heat.setStatus(HeatStatus.WARMUP);
+            }
+            case "start" -> {
+                int countdown = countdownOverride != null ? countdownOverride : heat.getCountdownSeconds();
+                heat.setCountdownSeconds(Math.max(0, countdown));
+                heat.setTimerStartedAt(now);
+                heat.setTimerPausedAt(null);
+                heat.setAccumulatedPausedMillis(0L);
+                heat.setTimerStoppedAt(null);
+                heat.setStatus(countdown > 0 ? HeatStatus.COUNTDOWN : HeatStatus.RUNNING);
+                for (HeatLane lane : heat.getLanes()) {
+                    if (lane.getParticipant() != null && lane.getLiveStatus() == LaneLiveStatus.WAITING) {
+                        lane.setLiveStatus(LaneLiveStatus.ACTIVE);
+                        lane.setLastUpdatedAt(now);
+                    }
+                }
+            }
+            case "running" -> {
+                if (heat.getTimerStartedAt() == null) {
+                    heat.setCountdownSeconds(0);
+                    heat.setTimerStartedAt(now);
+                }
+                heat.setStatus(HeatStatus.RUNNING);
+            }
+            case "pause" -> {
+                if (heat.getStatus() != HeatStatus.RUNNING && heat.getStatus() != HeatStatus.COUNTDOWN) {
+                    throw new BadRequestException("Cannot pause heat in status " + heat.getStatus());
+                }
+                heat.setTimerPausedAt(now);
+                heat.setStatus(HeatStatus.PAUSED);
+            }
+            case "resume" -> {
+                if (heat.getStatus() != HeatStatus.PAUSED || heat.getTimerPausedAt() == null) {
+                    throw new BadRequestException("Cannot resume heat that is not paused");
+                }
+                long pausedDuration = Duration.between(heat.getTimerPausedAt(), now).toMillis();
+                heat.setAccumulatedPausedMillis(heat.getAccumulatedPausedMillis() + Math.max(0L, pausedDuration));
+                heat.setTimerPausedAt(null);
+                long elapsed = heat.computeElapsedMillis(now);
+                heat.setStatus(elapsed < 0 ? HeatStatus.COUNTDOWN : HeatStatus.RUNNING);
+            }
+            case "stop", "finish" -> {
+                if (heat.getStatus() == HeatStatus.PAUSED && heat.getTimerPausedAt() != null) {
+                    heat.setTimerStoppedAt(heat.getTimerPausedAt());
+                } else {
+                    heat.setTimerStoppedAt(now);
+                }
+                heat.setTimerPausedAt(null);
+                heat.setStatus(HeatStatus.FINISHED);
+            }
+            case "complete" -> {
+                if (heat.getTimerStoppedAt() == null) {
+                    heat.setTimerStoppedAt(now);
+                }
+                heat.setStatus(HeatStatus.COMPLETED);
+            }
+            case "reset" -> {
+                heat.setStatus(HeatStatus.SCHEDULED);
+                heat.setTimerStartedAt(null);
+                heat.setTimerPausedAt(null);
+                heat.setAccumulatedPausedMillis(0L);
+                heat.setTimerStoppedAt(null);
+                for (HeatLane lane : heat.getLanes()) {
+                    lane.setLiveStatus(LaneLiveStatus.WAITING);
+                    lane.setCurrentBlockIndex(0);
+                    lane.setCurrentRound(1);
+                    lane.setCurrentMovementIndex(0);
+                    lane.setCurrentReps(0);
+                    lane.setNoRepCount(0);
+                    lane.setCurrentWeight(null);
+                    lane.setLastTiebreakSeconds(null);
+                    lane.setFinishTimeSeconds(null);
+                    lane.setLastUpdatedAt(now);
+                }
+            }
+            default -> throw new BadRequestException("Unknown timer action: " + action
+                    + ". Allowed: warmup, start, running, pause, resume, stop, complete, reset");
+        }
+
+        Heat saved = heatRepository.save(heat);
+        HeatResponse response = toResponse(saved);
+        broadcastHeatUpdate(response);
+        return response;
+    }
+
+    public void broadcastHeatUpdate(HeatResponse response) {
+        messagingTemplate.convertAndSend("/topic/heats/" + response.id(), response);
+    }
+
+    public Heat getEntity(Long id) {
+        return heatRepository.findById(id)
+                .orElseThrow(() -> new ResourceNotFoundException("Heat not found: " + id));
+    }
+
+    public Heat getDetailedEntity(Long id) {
+        return heatRepository.findByIdDetailed(id)
+                .orElseThrow(() -> new ResourceNotFoundException("Heat not found: " + id));
+    }
+
+    /**
+     * Computes CrossFit/Circle21 center-lane fill order (e.g. 6 lanes -> [3, 4, 2, 5, 1, 6]).
+     */
+    public static List<Integer> computeCenterLaneOrder(int laneCount) {
+        List<Integer> order = new ArrayList<>(laneCount);
+        int center = (laneCount + 1) / 2;
+        order.add(center);
+        for (int offset = 1; order.size() < laneCount; offset++) {
+            if (center + offset <= laneCount) {
+                order.add(center + offset);
+            }
+            if (center - offset >= 1 && order.size() < laneCount) {
+                order.add(center - offset);
+            }
+        }
+        return order;
+    }
+
+    private List<Integer> sequentialLaneOrder(int laneCount) {
+        List<Integer> order = new ArrayList<>(laneCount);
+        for (int i = 1; i <= laneCount; i++) {
+            order.add(i);
+        }
+        return order;
+    }
+
+    private List<Participant> orderParticipants(List<Participant> eligible, Long divisionId, SeedingStrategy strategy) {
+        List<Participant> copy = new ArrayList<>(eligible);
+        switch (strategy) {
+            case RANDOM -> Collections.shuffle(copy);
+            case ALPHABETICAL -> copy.sort(Comparator.comparing(Participant::getDisplayName, String.CASE_INSENSITIVE_ORDER));
+            case LEADERBOARD_ASC, LEADERBOARD_DESC -> {
+                DivisionLeaderboardResponse lb = leaderboardService.getDivisionLeaderboard(divisionId, true);
+                Map<Long, Integer> rankIndex = new HashMap<>();
+                for (int i = 0; i < lb.standings().size(); i++) {
+                    LeaderboardRow row = lb.standings().get(i);
+                    rankIndex.put(row.participantId(), i);
+                }
+                copy.sort(Comparator.comparingInt(p -> rankIndex.getOrDefault(p.getId(), Integer.MAX_VALUE)));
+                if (strategy == SeedingStrategy.LEADERBOARD_ASC) {
+                    // Lowest ranked first (Heat 1), #1 ranked last (Final Heat)
+                    Collections.reverse(copy);
+                }
+            }
+        }
+        return copy;
+    }
+
+    public HeatResponse toResponse(Heat heat) {
+        Instant now = Instant.now();
+        long elapsedMillis = heat.computeElapsedMillis(now);
+
+        HeatStatus effectiveStatus = heat.getStatus();
+        if (effectiveStatus == HeatStatus.COUNTDOWN && elapsedMillis >= 0) {
+            effectiveStatus = HeatStatus.RUNNING;
+        }
+
+        HeatTimerState timer = new HeatTimerState(
+                effectiveStatus,
+                heat.getCountdownSeconds(),
+                heat.getTimerStartedAt(),
+                heat.getTimerPausedAt(),
+                heat.getAccumulatedPausedMillis(),
+                heat.getTimerStoppedAt(),
+                elapsedMillis,
+                now
+        );
+
+        Map<Long, Integer> liveRanks = computeLiveLaneRanks(heat.getLanes());
+
+        List<HeatLaneResponse> lanes = heat.getLanes().stream()
+                .sorted(Comparator.comparingInt(HeatLane::getLaneNumber))
+                .map(l -> new HeatLaneResponse(
+                        l.getId(),
+                        l.getLaneNumber(),
+                        l.getParticipant() != null ? l.getParticipant().getId() : null,
+                        l.getParticipant() != null ? l.getParticipant().getDisplayName() : null,
+                        l.getParticipant() != null ? l.getParticipant().getBibNumber() : null,
+                        l.getParticipant() != null ? l.getParticipant().getBoxClub() : null,
+                        l.getParticipant() != null ? l.getParticipant().getCountry() : null,
+                        l.getJudge() != null ? l.getJudge().getId() : null,
+                        l.getJudge() != null ? l.getJudge().getFullName() : null,
+                        l.getJudge() != null ? l.getJudge().getCode() : null,
+                        l.getLiveStatus(),
+                        l.getCurrentBlockIndex(),
+                        l.getCurrentRound(),
+                        l.getCurrentMovementIndex(),
+                        l.getCurrentReps(),
+                        l.getNoRepCount(),
+                        l.getCurrentWeight(),
+                        l.getLastTiebreakSeconds(),
+                        l.getFinishTimeSeconds(),
+                        l.getId() != null ? liveRanks.get(l.getId()) : null,
+                        l.getLastUpdatedAt()
+                ))
+                .toList();
+
+        Workout w = heat.getWorkout();
+        return new HeatResponse(
+                heat.getId(),
+                w.getId(),
+                w.getEventNumber(),
+                w.getName(),
+                w.getDivision().getId(),
+                w.getDivision().getName(),
+                heat.getArena().getId(),
+                heat.getArena().getName(),
+                heat.getHeatNumber(),
+                heat.getName(),
+                heat.getScheduledStartTime(),
+                heat.getDurationMinutes(),
+                timer,
+                lanes
+        );
+    }
+
+    private Map<Long, Integer> computeLiveLaneRanks(List<HeatLane> lanes) {
+        List<HeatLane> occupied = lanes.stream()
+                .filter(l -> l.getParticipant() != null && l.getId() != null)
+                .sorted(this::compareLiveLaneProgress)
+                .toList();
+
+        Map<Long, Integer> result = new HashMap<>();
+        for (int i = 0; i < occupied.size(); i++) {
+            if (i > 0 && compareLiveLaneProgress(occupied.get(i - 1), occupied.get(i)) == 0) {
+                result.put(occupied.get(i).getId(), result.get(occupied.get(i - 1).getId()));
+            } else {
+                result.put(occupied.get(i).getId(), i + 1);
+            }
+        }
+        return result;
+    }
+
+    private int compareLiveLaneProgress(HeatLane a, HeatLane b) {
+        int tierA = liveStatusTier(a.getLiveStatus());
+        int tierB = liveStatusTier(b.getLiveStatus());
+        if (tierA != tierB) {
+            return Integer.compare(tierA, tierB);
+        }
+        if (a.getLiveStatus() == LaneLiveStatus.FINISHED) {
+            BigDecimal tA = a.getFinishTimeSeconds() != null ? a.getFinishTimeSeconds() : BigDecimal.valueOf(Long.MAX_VALUE);
+            BigDecimal tB = b.getFinishTimeSeconds() != null ? b.getFinishTimeSeconds() : BigDecimal.valueOf(Long.MAX_VALUE);
+            return tA.compareTo(tB);
+        }
+        // Higher block, higher weight (if lifting), higher reps, lower tiebreak
+        int blockCmp = Integer.compare(b.getCurrentBlockIndex(), a.getCurrentBlockIndex());
+        if (blockCmp != 0) {
+            return blockCmp;
+        }
+        if (a.getCurrentWeight() != null || b.getCurrentWeight() != null) {
+            BigDecimal wA = a.getCurrentWeight() != null ? a.getCurrentWeight() : BigDecimal.ZERO;
+            BigDecimal wB = b.getCurrentWeight() != null ? b.getCurrentWeight() : BigDecimal.ZERO;
+            int wCmp = wB.compareTo(wA);
+            if (wCmp != 0) {
+                return wCmp;
+            }
+        }
+        int repCmp = Integer.compare(b.getCurrentReps(), a.getCurrentReps());
+        if (repCmp != 0) {
+            return repCmp;
+        }
+        if (a.getLastTiebreakSeconds() != null && b.getLastTiebreakSeconds() != null) {
+            return a.getLastTiebreakSeconds().compareTo(b.getLastTiebreakSeconds());
+        }
+        return 0;
+    }
+
+    private int liveStatusTier(LaneLiveStatus status) {
+        if (status == null) {
+            return 2;
+        }
+        return switch (status) {
+            case FINISHED -> 0;
+            case ACTIVE, CAPPED -> 1;
+            case WAITING -> 2;
+            case DNF -> 3;
+            case DNS -> 4;
+        };
+    }
+}

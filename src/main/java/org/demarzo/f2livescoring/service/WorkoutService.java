@@ -1,59 +1,344 @@
 package org.demarzo.f2livescoring.service;
 
-import lombok.extern.slf4j.Slf4j;
-import org.demarzo.f2livescoring.dto.WorkoutDto;
-import org.demarzo.f2livescoring.model.Workout;
+import lombok.RequiredArgsConstructor;
+import org.demarzo.f2livescoring.dto.LeaderboardDtos.DivisionLeaderboardResponse;
+import org.demarzo.f2livescoring.dto.LeaderboardDtos.LeaderboardRow;
+import org.demarzo.f2livescoring.dto.WorkoutDtos.*;
+import org.demarzo.f2livescoring.exception.BadRequestException;
+import org.demarzo.f2livescoring.exception.ResourceNotFoundException;
+import org.demarzo.f2livescoring.model.*;
+import org.demarzo.f2livescoring.repository.DivisionRepository;
+import org.demarzo.f2livescoring.repository.MovementRepository;
+import org.demarzo.f2livescoring.repository.ParticipantRepository;
 import org.demarzo.f2livescoring.repository.WorkoutRepository;
-import org.springframework.beans.factory.annotation.Autowired;
+import org.demarzo.f2livescoring.security.AuthContext;
+import org.demarzo.f2livescoring.security.Role;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
 
+import java.math.BigDecimal;
+import java.time.Instant;
+import java.util.ArrayList;
 import java.util.List;
-import java.util.Optional;
+import java.util.Set;
+import java.util.stream.Collectors;
 
 @Service
-@Slf4j
+@RequiredArgsConstructor
 public class WorkoutService {
 
-    @Autowired
-    private WorkoutRepository workoutRepository;
+    private final WorkoutRepository workoutRepository;
+    private final DivisionRepository divisionRepository;
+    private final MovementRepository movementRepository;
+    private final ParticipantRepository participantRepository;
+    private final LeaderboardService leaderboardService;
 
-    public List<Workout> getAllWorkouts() {
-        log.debug("Fetching all workouts");
-        List<Workout> workouts = workoutRepository.findAll();
-        log.debug("Found {} workouts", workouts.size());
-        return workouts;
+    @Transactional(readOnly = true)
+    public List<WorkoutResponse> findAll(Long divisionId, boolean includeDrafts) {
+        boolean allowDrafts = includeDrafts && AuthContext.current().atLeast(Role.JUDGE);
+        List<Workout> workouts = divisionId != null
+                ? workoutRepository.findAllByDivisionIdOrderByEventNumberAsc(divisionId)
+                : workoutRepository.findAllByOrderByDivisionIdAscEventNumberAsc();
+        Instant now = Instant.now();
+        return workouts.stream()
+                .filter(w -> allowDrafts || (w.getStatus() == WorkoutStatus.PUBLISHED
+                        && (w.getReleaseAt() == null || !w.getReleaseAt().isAfter(now))))
+                .map(this::toResponse)
+                .toList();
     }
 
-    public Optional<Workout> findById(long id) {
-        log.debug("Finding Workout by id {}", id);
-        Optional<Workout> workout = workoutRepository.findById(id);
-        if (workout.isPresent()) {
-            log.debug("Found workout: {} - Event {} (id={})", workout.get().getName(), workout.get().getEventNumber(), id);
-        } else {
-            log.debug("Workout with id {} not found", id);
+    @Transactional(readOnly = true)
+    public WorkoutResponse findById(Long id) {
+        Workout workout = getEntity(id);
+        return toResponse(workout);
+    }
+
+    @Transactional
+    public WorkoutResponse create(WorkoutRequest req) {
+        Division division = divisionRepository.findById(req.divisionId())
+                .orElseThrow(() -> new ResourceNotFoundException("Division not found: " + req.divisionId()));
+        Workout workout = new Workout();
+        workout.setDivision(division);
+        applyWorkoutFields(workout, req);
+        replaceBlocks(workout, req.blocks());
+        return toResponse(workoutRepository.save(workout));
+    }
+
+    @Transactional
+    public WorkoutResponse update(Long id, WorkoutRequest req) {
+        Workout workout = getEntity(id);
+        Division division = divisionRepository.findById(req.divisionId())
+                .orElseThrow(() -> new ResourceNotFoundException("Division not found: " + req.divisionId()));
+        workout.setDivision(division);
+        applyWorkoutFields(workout, req);
+        if (req.blocks() != null) {
+            replaceBlocks(workout, req.blocks());
         }
-        return workout;
+        return toResponse(workoutRepository.save(workout));
     }
 
-    public Workout createWorkoutByDto(WorkoutDto workout) {
-        log.debug("Creating Workout - divisionName={}", workout.getDivisionName());
-        Workout newWorkout = new Workout();
-        newWorkout.setName(workout.getDivisionName());
-        newWorkout = workoutRepository.save(newWorkout);
-        log.info("Successfully created workout with id {}", newWorkout.getId());
-        return newWorkout;
-    }
-
-    public boolean deleteById(long id) {
-        log.debug("Deleting Workout by id {}", id);
-        Optional<Workout> workout = workoutRepository.findById(id);
-        if (workout.isPresent()) {
-            workoutRepository.deleteById(id);
-            log.info("Successfully deleted workout: {} (id={})", workout.get().getName(), id);
-            return true;
-        } else {
-            log.warn("Workout with id {} not found, cannot delete", id);
-            return false;
+    @Transactional
+    public WorkoutResponse updateStatus(Long id, WorkoutStatusRequest req) {
+        Workout workout = getEntity(id);
+        if (req.status() != null) {
+            workout.setStatus(req.status());
         }
+        if (req.scoresRevealed() != null) {
+            workout.setScoresRevealed(req.scoresRevealed());
+        }
+        if (req.releaseAt() != null) {
+            workout.setReleaseAt(req.releaseAt());
+        }
+        return toResponse(workoutRepository.save(workout));
+    }
+
+    @Transactional
+    public WorkoutResponse cloneToDivision(Long sourceWorkoutId, CloneWorkoutRequest req) {
+        Workout source = getEntity(sourceWorkoutId);
+        Division targetDivision = divisionRepository.findById(req.targetDivisionId())
+                .orElseThrow(() -> new ResourceNotFoundException("Target division not found: " + req.targetDivisionId()));
+
+        Workout copy = new Workout();
+        copy.setDivision(targetDivision);
+        copy.setName(req.newName() != null && !req.newName().isBlank() ? req.newName().trim() : source.getName());
+        copy.setEventNumber(req.newEventNumber() != null ? req.newEventNumber() : source.getEventNumber());
+        copy.setDescription(source.getDescription());
+        copy.setMovementStandards(source.getMovementStandards());
+        copy.setFlowNotes(source.getFlowNotes());
+        copy.setStatus(WorkoutStatus.DRAFT);
+        copy.setReleaseAt(source.getReleaseAt());
+        copy.setScoresRevealed(source.isScoresRevealed());
+        copy.setFinal(source.isFinal());
+        copy.setCutTopN(source.getCutTopN());
+        copy.setDefaultDurationMinutes(source.getDefaultDurationMinutes());
+
+        for (WorkoutBlock srcBlock : source.getBlocks()) {
+            WorkoutBlock blockCopy = new WorkoutBlock();
+            blockCopy.setOrderIndex(srcBlock.getOrderIndex());
+            blockCopy.setName(srcBlock.getName());
+            blockCopy.setWorkoutBlockType(srcBlock.getWorkoutBlockType());
+            blockCopy.setRounds(srcBlock.getRounds());
+            blockCopy.setTimeCapSeconds(srcBlock.getTimeCapSeconds());
+            blockCopy.setIntervalSeconds(srcBlock.getIntervalSeconds());
+            blockCopy.setScored(srcBlock.isScored());
+            blockCopy.setScoreLabel(srcBlock.getScoreLabel());
+            blockCopy.setScoreType(srcBlock.getScoreType());
+            blockCopy.setTargetTotalReps(srcBlock.getTargetTotalReps());
+            blockCopy.setTiebreakEnabled(srcBlock.isTiebreakEnabled());
+            blockCopy.setTiebreakLabel(srcBlock.getTiebreakLabel());
+            blockCopy.setPointsMultiplier(srcBlock.getPointsMultiplier());
+
+            for (WorkoutBlockMovement srcMov : srcBlock.getMovements()) {
+                WorkoutBlockMovement movCopy = new WorkoutBlockMovement();
+                movCopy.setMovement(srcMov.getMovement());
+                movCopy.setOrderIndex(srcMov.getOrderIndex());
+                movCopy.setReps(srcMov.getReps());
+                movCopy.setVolume(srcMov.getVolume());
+                movCopy.setUnit(srcMov.getUnit());
+                movCopy.setNotes(srcMov.getNotes());
+                blockCopy.addMovement(movCopy);
+            }
+            copy.addBlock(blockCopy);
+        }
+
+        return toResponse(workoutRepository.save(copy));
+    }
+
+    /**
+     * Applies a competition cut after this workout's eventNumber:
+     * Top N active participants advance; everyone ranked below Top N is marked cutAfterEventNumber = workout.eventNumber.
+     */
+    @Transactional
+    public ApplyCutResponse applyCut(Long workoutId, ApplyCutRequest req) {
+        Workout workout = getEntity(workoutId);
+        Long divisionId = workout.getDivision().getId();
+        int topN = req.topN();
+
+        DivisionLeaderboardResponse lb = leaderboardService.getDivisionLeaderboard(divisionId, true);
+        List<LeaderboardRow> eligibleRows = lb.standings().stream()
+                .filter(row -> row.status() == ParticipantStatus.APPROVED && !row.cut())
+                .toList();
+
+        List<Long> advancingIds = new ArrayList<>();
+        List<Long> eliminatedIds = new ArrayList<>();
+
+        for (int i = 0; i < eligibleRows.size(); i++) {
+            LeaderboardRow row = eligibleRows.get(i);
+            if (i < topN) {
+                advancingIds.add(row.participantId());
+            } else {
+                eliminatedIds.add(row.participantId());
+            }
+        }
+
+        Set<Long> eliminatedSet = eliminatedIds.stream().collect(Collectors.toSet());
+        List<Participant> divisionParticipants = participantRepository.findAllByDivisionIdOrderByBibNumberAscDisplayNameAsc(divisionId);
+        for (Participant p : divisionParticipants) {
+            if (eliminatedSet.contains(p.getId())) {
+                p.setCutAfterEventNumber(workout.getEventNumber());
+            }
+        }
+        participantRepository.saveAll(divisionParticipants);
+
+        return new ApplyCutResponse(
+                divisionId,
+                workout.getEventNumber(),
+                advancingIds.size(),
+                eliminatedIds.size(),
+                advancingIds,
+                eliminatedIds
+        );
+    }
+
+    @Transactional
+    public void delete(Long id) {
+        Workout workout = getEntity(id);
+        workoutRepository.delete(workout);
+    }
+
+    public Workout getEntity(Long id) {
+        return workoutRepository.findById(id)
+                .orElseThrow(() -> new ResourceNotFoundException("Workout not found: " + id));
+    }
+
+    private void applyWorkoutFields(Workout workout, WorkoutRequest req) {
+        workout.setName(req.name().trim());
+        workout.setEventNumber(req.eventNumber());
+        workout.setDescription(req.description());
+        workout.setMovementStandards(req.movementStandards());
+        workout.setFlowNotes(req.flowNotes());
+        workout.setStatus(req.status() != null ? req.status() : WorkoutStatus.DRAFT);
+        workout.setReleaseAt(req.releaseAt());
+        workout.setScoresRevealed(req.scoresRevealed() == null || req.scoresRevealed());
+        workout.setFinal(Boolean.TRUE.equals(req.isFinal()));
+        workout.setCutTopN(req.cutTopN());
+        workout.setDefaultDurationMinutes(req.defaultDurationMinutes());
+    }
+
+    private void replaceBlocks(Workout workout, List<WorkoutBlockRequest> blockRequests) {
+        workout.getBlocks().clear();
+        if (blockRequests == null || blockRequests.isEmpty()) {
+            return;
+        }
+        int scoredCounter = 0;
+        for (int i = 0; i < blockRequests.size(); i++) {
+            WorkoutBlockRequest br = blockRequests.get(i);
+            WorkoutBlock block = new WorkoutBlock();
+            block.setOrderIndex(br.orderIndex() != null ? br.orderIndex() : i);
+            block.setName(br.name());
+            block.setWorkoutBlockType(br.blockType());
+            block.setRounds(br.rounds());
+            block.setTimeCapSeconds(br.timeCapSeconds());
+            block.setIntervalSeconds(br.intervalSeconds());
+
+            boolean isScored = br.scored() != null ? br.scored() : (br.blockType() != WorkoutBlockType.REST);
+            block.setScored(isScored);
+            if (isScored) {
+                scoredCounter++;
+                String defaultLabel = blockRequests.size() == 1
+                        ? String.valueOf(workout.getEventNumber())
+                        : workout.getEventNumber() + String.valueOf((char) ('A' + scoredCounter - 1));
+                block.setScoreLabel(br.scoreLabel() != null && !br.scoreLabel().isBlank() ? br.scoreLabel().trim() : defaultLabel);
+                block.setScoreType(br.scoreType() != null ? br.scoreType() : inferDefaultScoreType(br.blockType()));
+            } else {
+                block.setScoreLabel(br.scoreLabel());
+                block.setScoreType(null);
+            }
+
+            block.setTargetTotalReps(br.targetTotalReps());
+            block.setTiebreakEnabled(Boolean.TRUE.equals(br.tiebreakEnabled()));
+            block.setTiebreakLabel(br.tiebreakLabel());
+            block.setPointsMultiplier(br.pointsMultiplier() != null ? br.pointsMultiplier() : BigDecimal.ONE);
+
+            if (br.movements() != null) {
+                for (int j = 0; j < br.movements().size(); j++) {
+                    WorkoutMovementRequest mr = br.movements().get(j);
+                    Movement movement = resolveMovement(mr);
+                    WorkoutBlockMovement wbm = new WorkoutBlockMovement();
+                    wbm.setMovement(movement);
+                    wbm.setOrderIndex(mr.orderIndex() != null ? mr.orderIndex() : j);
+                    wbm.setReps(mr.reps());
+                    wbm.setVolume(mr.volume());
+                    wbm.setUnit(mr.unit() != null ? mr.unit() : Unit.NONE);
+                    wbm.setNotes(mr.notes());
+                    block.addMovement(wbm);
+                }
+            }
+            workout.addBlock(block);
+        }
+    }
+
+    private Movement resolveMovement(WorkoutMovementRequest mr) {
+        if (mr.movementId() != null) {
+            return movementRepository.findById(mr.movementId())
+                    .orElseThrow(() -> new ResourceNotFoundException("Movement not found: " + mr.movementId()));
+        }
+        if (mr.movementName() != null && !mr.movementName().isBlank()) {
+            String name = mr.movementName().trim();
+            return movementRepository.findByNameIgnoreCase(name)
+                    .orElseGet(() -> movementRepository.save(new Movement(name)));
+        }
+        throw new BadRequestException("Workout movement must specify movementId or movementName");
+    }
+
+    private ScoreType inferDefaultScoreType(WorkoutBlockType blockType) {
+        return switch (blockType) {
+            case FOR_TIME -> ScoreType.TIME;
+            case FOR_WEIGHT -> ScoreType.WEIGHT;
+            case AMRAP, EMOM, LADDER, INTERVAL -> ScoreType.REPS;
+            case REST -> null;
+        };
+    }
+
+    public WorkoutResponse toResponse(Workout w) {
+        List<WorkoutBlockResponse> blocks = w.getBlocks().stream()
+                .map(b -> new WorkoutBlockResponse(
+                        b.getId(),
+                        b.getOrderIndex(),
+                        b.getName(),
+                        b.getWorkoutBlockType(),
+                        b.getRounds(),
+                        b.getTimeCapSeconds(),
+                        b.getIntervalSeconds(),
+                        b.isScored(),
+                        b.getScoreLabel(),
+                        b.getScoreType(),
+                        b.getTargetTotalReps(),
+                        b.isTiebreakEnabled(),
+                        b.getTiebreakLabel(),
+                        b.getPointsMultiplier(),
+                        b.getMovements().stream()
+                                .map(m -> new WorkoutMovementResponse(
+                                        m.getId(),
+                                        m.getMovement().getId(),
+                                        m.getMovement().getName(),
+                                        m.getOrderIndex(),
+                                        m.getReps(),
+                                        m.getVolume(),
+                                        m.getUnit(),
+                                        m.getNotes()
+                                ))
+                                .toList()
+                ))
+                .toList();
+
+        return new WorkoutResponse(
+                w.getId(),
+                w.getName(),
+                w.getEventNumber(),
+                w.getDivision().getId(),
+                w.getDivision().getName(),
+                w.getDescription(),
+                w.getMovementStandards(),
+                w.getFlowNotes(),
+                w.getStatus(),
+                w.getReleaseAt(),
+                w.isScoresRevealed(),
+                w.isFinal(),
+                w.getCutTopN(),
+                w.getDefaultDurationMinutes(),
+                w.estimateDurationMinutes(),
+                blocks
+        );
     }
 }

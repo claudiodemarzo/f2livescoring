@@ -1,71 +1,82 @@
 package org.demarzo.f2livescoring.model;
 
 import jakarta.persistence.*;
-import lombok.Data;
-import lombok.extern.slf4j.Slf4j;
+import lombok.Getter;
+import lombok.NoArgsConstructor;
+import lombok.Setter;
 
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
 
-@Slf4j
-@Data
+@Getter
+@Setter
+@NoArgsConstructor
 @Entity
-@Table
+@Table(name = "workout")
 public class Workout {
+
     @Id
     @GeneratedValue(strategy = GenerationType.IDENTITY)
     private Long id;
 
-    @Column
+    @Column(nullable = false, length = 200)
     private String name;
 
-    @Column
+    @Column(name = "event_number", nullable = false)
     private Integer eventNumber;
 
-    @OneToMany(cascade = CascadeType.ALL)
-    private List<WorkoutBlock> blocks;
-
-    @ManyToOne(fetch = FetchType.EAGER)
+    @ManyToOne(fetch = FetchType.LAZY, optional = false)
+    @JoinColumn(name = "division_id", nullable = false)
     private Division division;
 
-    public void addBlock(WorkoutBlock workoutBlock) {
-        log.debug("Adding block to workout - id={}, blockType={}", this.id, workoutBlock.getWorkoutBlockType());
-        if(blocks == null) {
-            blocks = new ArrayList<>();
-            log.debug("Initialized blocks list for workout");
-        }
-        blocks.add(workoutBlock);
-        log.debug("Block added successfully - total blocks: {}", blocks.size());
+    @Column(columnDefinition = "TEXT")
+    private String description;
+
+    @Column(name = "movement_standards", columnDefinition = "TEXT")
+    private String movementStandards;
+
+    @Column(name = "flow_notes", columnDefinition = "TEXT")
+    private String flowNotes;
+
+    @Enumerated(EnumType.STRING)
+    @Column(nullable = false, length = 32)
+    private WorkoutStatus status = WorkoutStatus.DRAFT;
+
+    @Column(name = "release_at")
+    private Instant releaseAt;
+
+    @Column(name = "scores_revealed", nullable = false)
+    private boolean scoresRevealed = true;
+
+    @Column(name = "is_final", nullable = false)
+    private boolean isFinal = false;
+
+    @Column(name = "cut_top_n")
+    private Integer cutTopN;
+
+    @Column(name = "default_duration_minutes")
+    private Integer defaultDurationMinutes;
+
+    @OneToMany(mappedBy = "workout", cascade = CascadeType.ALL, orphanRemoval = true)
+    @OrderBy("orderIndex ASC")
+    private List<WorkoutBlock> blocks = new ArrayList<>();
+
+    public void addBlock(WorkoutBlock block) {
+        block.setWorkout(this);
+        this.blocks.add(block);
     }
 
-    public void printWorkout() {
-        log.info("Printing workout - id={}, name={}, event={}, division={}", 
-            this.id, this.name, this.eventNumber, 
-            this.division != null ? this.division.getName() : "N/A");
-        
-        System.out.println(eventNumber + " \"" + name + "\" - Division: " + 
-            (division != null ? division.getName() : "N/A"));
-        
-        if (blocks != null) {
-            for (int i  = 0; i < blocks.size(); i++) {
-                WorkoutBlock block = blocks.get(i);
-                log.debug("Printing block {} - type={}, rounds={}, timeCap={}s", 
-                    i + 1, block.getWorkoutBlockType(), block.getRounds(), 
-                    block.getTimeCap() != null ? block.getTimeCap().getSeconds() : "N/A");
-                
-                System.out.println("Block " + (i + 1) + " - " + 
-                    (block.getTimeCap() != null ? block.getTimeCap().getSeconds() : "N/A") + 
-                    "s - " + block.getRounds() + " Rounds " + block.getWorkoutBlockType().name());
-                System.out.println("-- MOVEMENTS --");
-                
-                if (block.getMovements() != null) {
-                    for(WorkoutBlockMovement movement : block.getMovements()) {
-                        System.out.println(movement.getReps() + " " + movement.getMovement().getName() + 
-                            " (" + movement.getVolume() + movement.getUnit() + ")");
-                    }
-                    log.debug("Printed {} movements from block {}", block.getMovements().size(), i + 1);
-                }
-            }
+    public int estimateDurationMinutes() {
+        if (defaultDurationMinutes != null && defaultDurationMinutes > 0) {
+            return defaultDurationMinutes;
         }
+        long totalSeconds = blocks.stream()
+                .mapToLong(b -> b.getTimeCapSeconds() != null ? b.getTimeCapSeconds() : 0L)
+                .sum();
+        if (totalSeconds <= 0) {
+            return 15;
+        }
+        return (int) Math.max(1, Math.ceil(totalSeconds / 60.0));
     }
 }

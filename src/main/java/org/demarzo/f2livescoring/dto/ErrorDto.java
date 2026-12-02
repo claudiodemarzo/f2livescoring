@@ -1,12 +1,18 @@
 package org.demarzo.f2livescoring.dto;
 
-import lombok.AllArgsConstructor;
-import lombok.Data;
+import com.fasterxml.jackson.annotation.JsonInclude;
 
-@Data
-@AllArgsConstructor
-public class ErrorDto {
-    private String message;
-    private String exceptionType;
-    private String stackTrace;
+import java.time.Instant;
+import java.util.Map;
+
+@JsonInclude(JsonInclude.Include.NON_NULL)
+public record ErrorDto(
+        Instant timestamp,
+        int status,
+        String error,
+        String message,
+        String path,
+        Map<String, String> fieldErrors,
+        String stackTrace
+) {
 }

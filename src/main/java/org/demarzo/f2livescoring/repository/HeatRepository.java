@@ -1,0 +1,30 @@
+package org.demarzo.f2livescoring.repository;
+
+import org.demarzo.f2livescoring.model.Heat;
+import org.demarzo.f2livescoring.model.HeatStatus;
+import org.springframework.data.jpa.repository.JpaRepository;
+import org.springframework.data.jpa.repository.Query;
+import org.springframework.data.repository.query.Param;
+
+import java.util.List;
+import java.util.Optional;
+
+public interface HeatRepository extends JpaRepository<Heat, Long> {
+    List<Heat> findAllByOrderByScheduledStartTimeAscHeatNumberAsc();
+    List<Heat> findAllByWorkoutIdOrderByHeatNumberAsc(Long workoutId);
+    List<Heat> findAllByArenaIdOrderByScheduledStartTimeAscHeatNumberAsc(Long arenaId);
+    List<Heat> findAllByWorkoutDivisionIdOrderByScheduledStartTimeAscHeatNumberAsc(Long divisionId);
+    List<Heat> findAllByStatusInOrderByScheduledStartTimeAscHeatNumberAsc(List<HeatStatus> statuses);
+
+    @Query("""
+        select distinct h from Heat h
+        left join fetch h.lanes l
+        left join fetch l.participant p
+        left join fetch l.judge j
+        join fetch h.workout w
+        join fetch w.division d
+        join fetch h.arena a
+        where h.id = :id
+        """)
+    Optional<Heat> findByIdDetailed(@Param("id") Long id);
+}

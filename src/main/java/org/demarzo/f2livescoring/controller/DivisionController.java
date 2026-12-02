@@ -1,66 +1,61 @@
 package org.demarzo.f2livescoring.controller;
 
-import lombok.extern.slf4j.Slf4j;
-import org.demarzo.f2livescoring.dto.DivisionDto;
-import org.demarzo.f2livescoring.model.Division;
+import io.swagger.v3.oas.annotations.Operation;
+import io.swagger.v3.oas.annotations.tags.Tag;
+import jakarta.validation.Valid;
+import lombok.RequiredArgsConstructor;
+import org.demarzo.f2livescoring.dto.DivisionDtos.DivisionRequest;
+import org.demarzo.f2livescoring.dto.DivisionDtos.DivisionResponse;
+import org.demarzo.f2livescoring.security.RequireRole;
+import org.demarzo.f2livescoring.security.Role;
 import org.demarzo.f2livescoring.service.DivisionService;
-import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.*;
 
 import java.util.List;
-import java.util.Optional;
 
-@Slf4j
 @RestController
-@RequestMapping("division")
+@RequestMapping("/api/v1/divisions")
+@RequiredArgsConstructor
+@Tag(name = "Divisions", description = "Competition divisions (Individual & Team) with eligibility rules and capacities")
 public class DivisionController {
-    @Autowired
-    private DivisionService divisionService;
+
+    private final DivisionService divisionService;
 
     @GetMapping
-    public ResponseEntity<List<Division>> findAll() {
-        log.info("GET /division - Fetching all divisions");
-        List<Division> divisions = divisionService.getAll();
-        log.debug("Found {} divisions", divisions.size());
-        return ResponseEntity.ok(divisions);
+    @Operation(summary = "List all divisions")
+    public ResponseEntity<List<DivisionResponse>> findAll(
+            @RequestParam(defaultValue = "false") boolean activeOnly
+    ) {
+        return ResponseEntity.ok(divisionService.findAll(activeOnly));
     }
 
-    @GetMapping("{id}")
-    public ResponseEntity<Division> findById(@PathVariable long id) {
-        log.info("GET /division/{} - Find division by ID", id);
-        Optional<Division> division = divisionService.getById(id);
-        if (division.isEmpty()) {
-            log.warn("Division with ID {} not found", id);
-            return ResponseEntity.notFound().build();
-        }
-        log.debug("Found division: {}", division.get().getName());
-        return division.map(ResponseEntity::ok).orElseGet(() -> ResponseEntity.notFound().build());
+    @GetMapping("/{id}")
+    @Operation(summary = "Get division by ID")
+    public ResponseEntity<DivisionResponse> findById(@PathVariable Long id) {
+        return ResponseEntity.ok(divisionService.findById(id));
     }
 
-    @DeleteMapping("{id}")
-    public ResponseEntity<?> deleteById(@PathVariable long id) {
-        log.info("DELETE /division/{} - Deleting division", id);
-        try {
-            divisionService.deleteById(id);
-            log.info("Successfully deleted division with ID {}", id);
-            return ResponseEntity.ok().build();
-        } catch (Exception e) {
-            log.error("Error deleting division with ID {}", id, e);
-            throw e;
-        }
+    @PostMapping
+    @RequireRole(Role.ADMIN)
+    @Operation(summary = "Create a new division")
+    public ResponseEntity<DivisionResponse> create(@Valid @RequestBody DivisionRequest request) {
+        return ResponseEntity.status(HttpStatus.CREATED).body(divisionService.create(request));
     }
 
-    @PatchMapping("{id}")
-    public ResponseEntity<?> updateById(@PathVariable long id, @RequestBody DivisionDto division) {
-        log.info("PATCH /division/{} - Updating division with name: {}", id, division.getName());
-        try {
-            Division updatedDivision = divisionService.updateById(id, division);
-            log.info("Successfully updated division with ID {}", id);
-            return ResponseEntity.ok(updatedDivision);
-        } catch (Exception e) {
-            log.error("Error updating division with ID {}", id, e);
-            throw e;
-        }
+    @PutMapping("/{id}")
+    @RequireRole(Role.ADMIN)
+    @Operation(summary = "Update a division")
+    public ResponseEntity<DivisionResponse> update(@PathVariable Long id, @Valid @RequestBody DivisionRequest request) {
+        return ResponseEntity.ok(divisionService.update(id, request));
+    }
+
+    @DeleteMapping("/{id}")
+    @RequireRole(Role.ADMIN)
+    @Operation(summary = "Delete a division")
+    public ResponseEntity<Void> delete(@PathVariable Long id) {
+        divisionService.delete(id);
+        return ResponseEntity.noContent().build();
     }
 }

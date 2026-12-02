@@ -1,43 +1,39 @@
 package org.demarzo.f2livescoring;
 
-import org.demarzo.f2livescoring.model.*;
 import org.junit.jupiter.api.Test;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc;
+import org.springframework.test.web.servlet.MockMvc;
 
-import java.time.Duration;
+import static org.hamcrest.Matchers.greaterThanOrEqualTo;
+import static org.hamcrest.Matchers.hasSize;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.*;
 
 @SpringBootTest
+@AutoConfigureMockMvc
 class F2livescoringApplicationTests {
 
+    @Autowired
+    private MockMvc mockMvc;
+
     @Test
-    void testPrintWorkout() {
-        Workout workout = workoutDT();
+    void contextLoadsWithFlywaySeededMovementsAndOpenApiDocs() throws Exception {
+        // Verify Flyway V1 + V2 ran and seeded 65 standard F2 movements
+        mockMvc.perform(get("/api/v1/movements"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$", hasSize(greaterThanOrEqualTo(50))));
 
-        workout.printWorkout();
+        // Verify singleton EventConfig initialized by V1
+        mockMvc.perform(get("/api/v1/event-config"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.name").value("F2 Live Competition"))
+                .andExpect(jsonPath("$.scoringSystem").value("LOW_POINT"));
+
+        // Verify OpenAPI v3 JSON specification is exposed
+        mockMvc.perform(get("/v3/api-docs"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.info.title").value("F2LiveScoring API"));
     }
-
-    private Workout workoutDT() {
-        Workout workout = new Workout();
-        workout.setDivision(new Division("RX Men"));
-        workout.setEventNumber(1);
-
-        workout.setName("DT");
-
-        WorkoutBlock workoutBlock = new WorkoutBlock();
-        workout.addBlock(workoutBlock);
-
-        workoutBlock.setRounds(5);
-        workoutBlock.setWorkoutBlockType(WorkoutBlockType.FOR_TIME);
-        workoutBlock.setTimeCap(Duration.ofMinutes(10));
-
-        Movement dls = new Movement("Deadlifts");
-        workoutBlock.addMovement(new WorkoutBlockMovement(dls, 12, 70, Unit.KG));
-        Movement hpc = new Movement("Hang Power Cleans");
-        workoutBlock.addMovement(new WorkoutBlockMovement(hpc, 9, 70, Unit.KG));
-        Movement pj = new Movement("Push Jerk");
-        workoutBlock.addMovement(new WorkoutBlockMovement(pj, 6, 70, Unit.KG));
-
-        return workout;
-    }
-
 }

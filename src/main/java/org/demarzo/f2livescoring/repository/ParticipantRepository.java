@@ -1,0 +1,26 @@
+package org.demarzo.f2livescoring.repository;
+
+import org.demarzo.f2livescoring.model.Participant;
+import org.demarzo.f2livescoring.model.ParticipantStatus;
+import org.springframework.data.jpa.repository.JpaRepository;
+import org.springframework.data.jpa.repository.Query;
+import org.springframework.data.repository.query.Param;
+
+import java.util.List;
+import java.util.Optional;
+
+public interface ParticipantRepository extends JpaRepository<Participant, Long> {
+    List<Participant> findAllByDivisionIdOrderByBibNumberAscDisplayNameAsc(Long divisionId);
+    List<Participant> findAllByDivisionIdAndStatusOrderByBibNumberAscDisplayNameAsc(Long divisionId, ParticipantStatus status);
+    Optional<Participant> findByCheckInCodeIgnoreCase(String checkInCode);
+    long countByDivisionIdAndStatusIn(Long divisionId, List<ParticipantStatus> statuses);
+
+    @Query("select coalesce(max(p.bibNumber), 0) from Participant p where p.division.id = :divisionId")
+    Integer findMaxBibNumberByDivisionId(@Param("divisionId") Long divisionId);
+
+    @Query("select distinct p from Participant p left join fetch p.members m left join fetch m.athlete where p.id = :id")
+    Optional<Participant> findByIdWithMembers(@Param("id") Long id);
+
+    @Query("select distinct p from Participant p left join fetch p.members m left join fetch m.athlete where p.division.id = :divisionId order by p.bibNumber asc, p.displayName asc")
+    List<Participant> findAllByDivisionIdWithMembers(@Param("divisionId") Long divisionId);
+}

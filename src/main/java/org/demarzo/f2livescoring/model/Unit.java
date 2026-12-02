@@ -2,6 +2,12 @@ package org.demarzo.f2livescoring.model;
 
 public enum Unit {
     KG,
+    LB,
     METERS,
-    SECONDS
+    FEET,
+    SECONDS,
+    CALORIES,
+    WATTS,
+    REPS,
+    NONE
 }

@@ -1,0 +1,346 @@
+package org.demarzo.f2livescoring.service;
+
+import lombok.RequiredArgsConstructor;
+import org.demarzo.f2livescoring.dto.AthleteDtos.AthleteRequest;
+import org.demarzo.f2livescoring.dto.CsvDtos.CsvImportResult;
+import org.demarzo.f2livescoring.dto.LeaderboardDtos.BlockPlacement;
+import org.demarzo.f2livescoring.dto.LeaderboardDtos.DivisionLeaderboardResponse;
+import org.demarzo.f2livescoring.dto.LeaderboardDtos.LeaderboardRow;
+import org.demarzo.f2livescoring.dto.LeaderboardDtos.ScoredBlockColumn;
+import org.demarzo.f2livescoring.dto.ParticipantDtos.MemberInput;
+import org.demarzo.f2livescoring.dto.ParticipantDtos.RegisterParticipantRequest;
+import org.demarzo.f2livescoring.model.*;
+import org.demarzo.f2livescoring.repository.DivisionRepository;
+import org.demarzo.f2livescoring.repository.HeatRepository;
+import org.demarzo.f2livescoring.repository.ParticipantRepository;
+import org.demarzo.f2livescoring.repository.ScoreRepository;
+import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
+
+import java.io.BufferedReader;
+import java.io.StringReader;
+import java.time.LocalDate;
+import java.util.*;
+
+@Service
+@RequiredArgsConstructor
+public class CsvService {
+
+    private final DivisionRepository divisionRepository;
+    private final ParticipantRepository participantRepository;
+    private final ParticipantService participantService;
+    private final LeaderboardService leaderboardService;
+    private final ScoreRepository scoreRepository;
+    private final HeatRepository heatRepository;
+
+    /**
+     * Imports participants from CSV with columns:
+     * division,display_name,athlete_name,athlete_surname,email,gender,date_of_birth,box_club,country,bib_number,waiver_accepted
+     */
+    @Transactional
+    public CsvImportResult importParticipantsCsv(String csvContent) {
+        if (csvContent == null || csvContent.isBlank()) {
+            return new CsvImportResult(0, 0, 0, List.of("CSV content is empty"));
+        }
+
+        List<String> errors = new ArrayList<>();
+        int totalRows = 0;
+        int imported = 0;
+        int skipped = 0;
+
+        try (BufferedReader reader = new BufferedReader(new StringReader(csvContent))) {
+            String headerLine = reader.readLine();
+            if (headerLine == null) {
+                return new CsvImportResult(0, 0, 0, List.of("Missing CSV header row"));
+            }
+            List<String> headers = parseCsvLine(headerLine).stream()
+                    .map(h -> h.trim().toLowerCase(Locale.ROOT).replace(" ", "_"))
+                    .toList();
+            Map<String, Integer> col = new HashMap<>();
+            for (int i = 0; i < headers.size(); i++) {
+                col.put(headers.get(i), i);
+            }
+
+            // Group rows for multi-member teams by (division + display_name) when teamSize > 1
+            record ParsedRow(int lineNum, String divisionName, String displayName, String athleteName,
+                             String athleteSurname, String email, Gender gender, LocalDate dob,
+                             String boxClub, String country, Integer bibNumber, boolean waiver) {}
+
+            List<ParsedRow> parsedRows = new ArrayList<>();
+            String line;
+            int lineNum = 1;
+            while ((line = reader.readLine()) != null) {
+                lineNum++;
+                if (line.isBlank()) {
+                    continue;
+                }
+                totalRows++;
+                List<String> values = parseCsvLine(line);
+                try {
+                    String divisionName = getCol(values, col, "division");
+                    String athleteName = getCol(values, col, "athlete_name");
+                    if (athleteName == null || athleteName.isBlank()) {
+                        athleteName = getCol(values, col, "name");
+                    }
+                    String athleteSurname = getCol(values, col, "athlete_surname");
+                    if (athleteSurname == null || athleteSurname.isBlank()) {
+                        athleteSurname = getCol(values, col, "surname");
+                    }
+                    String displayName = getCol(values, col, "display_name");
+                    if ((displayName == null || displayName.isBlank()) && athleteName != null && athleteSurname != null) {
+                        displayName = (athleteName + " " + athleteSurname).trim();
+                    }
+                    if (divisionName == null || divisionName.isBlank()) {
+                        throw new IllegalArgumentException("Missing division");
+                    }
+                    if (displayName == null || displayName.isBlank()) {
+                        throw new IllegalArgumentException("Missing display_name or athlete name/surname");
+                    }
+
+                    String email = getCol(values, col, "email");
+                    String genderStr = getCol(values, col, "gender");
+                    Gender gender = (genderStr != null && !genderStr.isBlank())
+                            ? Gender.valueOf(genderStr.trim().toUpperCase(Locale.ROOT))
+                            : null;
+                    String dobStr = getCol(values, col, "date_of_birth");
+                    LocalDate dob = (dobStr != null && !dobStr.isBlank()) ? LocalDate.parse(dobStr.trim()) : null;
+                    String boxClub = getCol(values, col, "box_club");
+                    String country = getCol(values, col, "country");
+                    String bibStr = getCol(values, col, "bib_number");
+                    Integer bib = (bibStr != null && !bibStr.isBlank()) ? Integer.parseInt(bibStr.trim()) : null;
+                    String waiverStr = getCol(values, col, "waiver_accepted");
+                    boolean waiver = waiverStr == null || waiverStr.isBlank() || Boolean.parseBoolean(waiverStr.trim());
+
+                    parsedRows.add(new ParsedRow(lineNum, divisionName.trim(), displayName.trim(),
+                            athleteName, athleteSurname, email, gender, dob, boxClub, country, bib, waiver));
+                } catch (Exception ex) {
+                    skipped++;
+                    errors.add("Row " + lineNum + ": " + ex.getMessage());
+                }
+            }
+
+            // Group rows for team divisions vs individual divisions
+            Map<String, List<ParsedRow>> grouped = new LinkedHashMap<>();
+            for (ParsedRow r : parsedRows) {
+                Division division = divisionRepository.findByNameIgnoreCase(r.divisionName())
+                        .orElseGet(() -> divisionRepository.save(new Division(r.divisionName())));
+                String groupKey = division.getTeamSize() > 1
+                        ? division.getId() + "::" + r.displayName().toLowerCase(Locale.ROOT)
+                        : division.getId() + "::row-" + r.lineNum();
+                grouped.computeIfAbsent(groupKey, k -> new ArrayList<>()).add(r);
+            }
+
+            for (List<ParsedRow> group : grouped.values()) {
+                ParsedRow first = group.get(0);
+                try {
+                    Division division = divisionRepository.findByNameIgnoreCase(first.divisionName())
+                            .orElseThrow();
+                    List<MemberInput> members = new ArrayList<>();
+                    for (int i = 0; i < group.size(); i++) {
+                        ParsedRow r = group.get(i);
+                        if (r.athleteName() != null && !r.athleteName().isBlank()
+                                && r.athleteSurname() != null && !r.athleteSurname().isBlank()) {
+                            members.add(new MemberInput(
+                                    null,
+                                    new AthleteRequest(
+                                            r.athleteName(), r.athleteSurname(), r.email(), r.gender(),
+                                            r.dob(), r.boxClub(), r.country(), null, null, null
+                                    ),
+                                    i == 0
+                            ));
+                        }
+                    }
+
+                    participantService.register(new RegisterParticipantRequest(
+                            division.getId(),
+                            first.displayName(),
+                            first.bibNumber(),
+                            first.boxClub(),
+                            first.country(),
+                            first.waiver(),
+                            null,
+                            members.isEmpty() ? null : members
+                    ));
+                    imported++;
+                } catch (Exception ex) {
+                    skipped += group.size();
+                    errors.add("Entry '" + first.displayName() + "' (row " + first.lineNum() + "): " + ex.getMessage());
+                }
+            }
+        } catch (Exception e) {
+            errors.add("Failed reading CSV: " + e.getMessage());
+        }
+
+        return new CsvImportResult(totalRows, imported, skipped, errors);
+    }
+
+    @Transactional(readOnly = true)
+    public String exportParticipantsCsv(Long divisionId) {
+        List<Participant> participants = divisionId != null
+                ? participantRepository.findAllByDivisionIdWithMembers(divisionId)
+                : participantRepository.findAll();
+
+        StringBuilder sb = new StringBuilder();
+        sb.append("id,division,bib_number,display_name,box_club,country,status,checked_in,check_in_code,waiver_accepted,members\n");
+        for (Participant p : participants) {
+            String members = p.getMembers().stream()
+                    .map(m -> m.getAthlete().getFullName().trim())
+                    .reduce((a, b) -> a + " | " + b)
+                    .orElse("");
+            sb.append(csv(p.getId()))
+                    .append(',').append(csv(p.getDivision().getName()))
+                    .append(',').append(csv(p.getBibNumber()))
+                    .append(',').append(csv(p.getDisplayName()))
+                    .append(',').append(csv(p.getBoxClub()))
+                    .append(',').append(csv(p.getCountry()))
+                    .append(',').append(csv(p.getStatus()))
+                    .append(',').append(csv(p.isCheckedIn()))
+                    .append(',').append(csv(p.getCheckInCode()))
+                    .append(',').append(csv(p.isWaiverAccepted()))
+                    .append(',').append(csv(members))
+                    .append('\n');
+        }
+        return sb.toString();
+    }
+
+    @Transactional(readOnly = true)
+    public String exportLeaderboardCsv(Long divisionId, boolean includeUnpublished) {
+        DivisionLeaderboardResponse lb = leaderboardService.getDivisionLeaderboard(divisionId, includeUnpublished);
+        StringBuilder sb = new StringBuilder();
+        sb.append("rank,tied,bib_number,participant,box_club,country,status,cut,total_points");
+        for (ScoredBlockColumn col : lb.columns()) {
+            sb.append(',').append(csv(col.scoreLabel() + " (" + col.workoutName() + ")"));
+        }
+        sb.append('\n');
+
+        for (LeaderboardRow row : lb.standings()) {
+            sb.append(row.overallRank())
+                    .append(',').append(row.tied())
+                    .append(',').append(csv(row.bibNumber()))
+                    .append(',').append(csv(row.displayName()))
+                    .append(',').append(csv(row.boxClub()))
+                    .append(',').append(csv(row.country()))
+                    .append(',').append(csv(row.status()))
+                    .append(',').append(row.cut())
+                    .append(',').append(row.totalPoints() != null ? row.totalPoints().toPlainString() : "0");
+            for (BlockPlacement bp : row.placements()) {
+                String cell = bp.rank() != null
+                        ? "#" + bp.rank() + " (" + bp.formattedScore() + ")"
+                        : bp.formattedScore();
+                sb.append(',').append(csv(cell));
+            }
+            sb.append('\n');
+        }
+        return sb.toString();
+    }
+
+    @Transactional(readOnly = true)
+    public String exportWorkoutScoresCsv(Long workoutId) {
+        List<Score> scores = scoreRepository.findAllByWorkoutId(workoutId);
+        StringBuilder sb = new StringBuilder();
+        sb.append("score_id,event_number,workout,score_label,bib_number,participant,outcome,status,formatted_score,time_seconds,reps,numeric_value,tiebreak_seconds,judge,athlete_confirmed\n");
+        for (Score s : scores) {
+            sb.append(csv(s.getId()))
+                    .append(',').append(csv(s.getWorkout().getEventNumber()))
+                    .append(',').append(csv(s.getWorkout().getName()))
+                    .append(',').append(csv(s.getWorkoutBlock().getScoreLabel()))
+                    .append(',').append(csv(s.getParticipant().getBibNumber()))
+                    .append(',').append(csv(s.getParticipant().getDisplayName()))
+                    .append(',').append(csv(s.getOutcome()))
+                    .append(',').append(csv(s.getStatus()))
+                    .append(',').append(csv(ScoreFormatter.format(s, s.getWorkoutBlock())))
+                    .append(',').append(csv(s.getEffectiveTimeSeconds()))
+                    .append(',').append(csv(s.getEffectiveReps()))
+                    .append(',').append(csv(s.getNumericValue()))
+                    .append(',').append(csv(s.getTiebreakSeconds()))
+                    .append(',').append(csv(s.getJudge() != null ? s.getJudge().getFullName() : ""))
+                    .append(',').append(csv(s.isAthleteConfirmed()))
+                    .append('\n');
+        }
+        return sb.toString();
+    }
+
+    @Transactional(readOnly = true)
+    public String exportHeatSheetCsv(Long workoutId, Long arenaId) {
+        List<Heat> heats;
+        if (workoutId != null) {
+            heats = heatRepository.findAllByWorkoutIdOrderByHeatNumberAsc(workoutId);
+        } else if (arenaId != null) {
+            heats = heatRepository.findAllByArenaIdOrderByScheduledStartTimeAscHeatNumberAsc(arenaId);
+        } else {
+            heats = heatRepository.findAllByOrderByScheduledStartTimeAscHeatNumberAsc();
+        }
+
+        StringBuilder sb = new StringBuilder();
+        sb.append("heat_id,scheduled_start,arena,division,event_number,workout,heat_number,lane_number,bib_number,participant,box_club,judge\n");
+        for (Heat h : heats) {
+            for (HeatLane lane : h.getLanes().stream().sorted(Comparator.comparingInt(HeatLane::getLaneNumber)).toList()) {
+                sb.append(csv(h.getId()))
+                        .append(',').append(csv(h.getScheduledStartTime()))
+                        .append(',').append(csv(h.getArena().getName()))
+                        .append(',').append(csv(h.getWorkout().getDivision().getName()))
+                        .append(',').append(csv(h.getWorkout().getEventNumber()))
+                        .append(',').append(csv(h.getWorkout().getName()))
+                        .append(',').append(csv(h.getHeatNumber()))
+                        .append(',').append(csv(lane.getLaneNumber()))
+                        .append(',').append(csv(lane.getParticipant() != null ? lane.getParticipant().getBibNumber() : ""))
+                        .append(',').append(csv(lane.getParticipant() != null ? lane.getParticipant().getDisplayName() : ""))
+                        .append(',').append(csv(lane.getParticipant() != null ? lane.getParticipant().getBoxClub() : ""))
+                        .append(',').append(csv(lane.getJudge() != null ? lane.getJudge().getFullName() : ""))
+                        .append('\n');
+            }
+        }
+        return sb.toString();
+    }
+
+    private String getCol(List<String> values, Map<String, Integer> col, String key) {
+        Integer idx = col.get(key);
+        if (idx == null || idx >= values.size()) {
+            return null;
+        }
+        return values.get(idx);
+    }
+
+    private List<String> parseCsvLine(String line) {
+        List<String> result = new ArrayList<>();
+        StringBuilder current = new StringBuilder();
+        boolean inQuotes = false;
+        for (int i = 0; i < line.length(); i++) {
+            char c = line.charAt(i);
+            if (inQuotes) {
+                if (c == '"') {
+                    if (i + 1 < line.length() && line.charAt(i + 1) == '"') {
+                        current.append('"');
+                        i++;
+                    } else {
+                        inQuotes = false;
+                    }
+                } else {
+                    current.append(c);
+                }
+            } else {
+                if (c == '"') {
+                    inQuotes = true;
+                } else if (c == ',') {
+                    result.add(current.toString());
+                    current.setLength(0);
+                } else {
+                    current.append(c);
+                }
+            }
+        }
+        result.add(current.toString());
+        return result;
+    }
+
+    private String csv(Object value) {
+        if (value == null) {
+            return "";
+        }
+        String s = value.toString();
+        if (s.contains(",") || s.contains("\"") || s.contains("\n") || s.contains("\r")) {
+            return "\"" + s.replace("\"", "\"\"") + "\"";
+        }
+        return s;
+    }
+}
