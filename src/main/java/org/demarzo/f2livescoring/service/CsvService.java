@@ -1,5 +1,9 @@
 package org.demarzo.f2livescoring.service;
 
+import jakarta.validation.ConstraintViolation;
+import jakarta.validation.Validator;
+import jakarta.validation.constraints.Email;
+import jakarta.validation.constraints.Size;
 import lombok.RequiredArgsConstructor;
 import org.demarzo.f2livescoring.dto.AthleteDtos.AthleteRequest;
 import org.demarzo.f2livescoring.dto.CsvDtos.CsvImportResult;
@@ -10,6 +14,7 @@ import org.demarzo.f2livescoring.dto.LeaderboardDtos.ScoredBlockColumn;
 import org.demarzo.f2livescoring.dto.ParticipantDtos.MemberInput;
 import org.demarzo.f2livescoring.dto.ParticipantDtos.RegisterParticipantRequest;
 import org.demarzo.f2livescoring.exception.BadRequestException;
+import org.demarzo.f2livescoring.exception.ResourceNotFoundException;
 import org.demarzo.f2livescoring.model.*;
 import org.demarzo.f2livescoring.repository.AthleteRepository;
 import org.demarzo.f2livescoring.repository.DivisionRepository;
@@ -17,10 +22,14 @@ import org.demarzo.f2livescoring.repository.HeatRepository;
 import org.demarzo.f2livescoring.repository.ParticipantMemberRepository;
 import org.demarzo.f2livescoring.repository.ParticipantRepository;
 import org.demarzo.f2livescoring.repository.ScoreRepository;
+import org.demarzo.f2livescoring.repository.WorkoutRepository;
 import org.demarzo.f2livescoring.security.AuthContext;
 import org.demarzo.f2livescoring.security.Role;
+import org.springframework.dao.CannotAcquireLockException;
+import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionTemplate;
 
 import java.time.Instant;
 import java.time.LocalDate;
@@ -38,7 +47,16 @@ public class CsvService {
     private final LeaderboardService leaderboardService;
     private final EventConfigService eventConfigService;
     private final ScoreRepository scoreRepository;
+    private final WorkoutRepository workoutRepository;
     private final HeatRepository heatRepository;
+    private final Validator validator;
+    private final TransactionTemplate transactionTemplate;
+
+    private record ParsedRow(int lineNum, String divisionName, String displayName, String athleteName,
+                             String athleteSurname, String email, Gender gender, LocalDate dob,
+                             String boxClub, String country, Integer bibNumber, boolean waiver) {}
+
+    private record EmailProbe(@Email @Size(max = 200) String email) {}
 
     /**
      * Imports participants from CSV with columns:
@@ -79,10 +97,6 @@ public class CsvService {
             }
 
             // Group rows for multi-member teams by (division + display_name) when teamSize > 1
-            record ParsedRow(int lineNum, String divisionName, String displayName, String athleteName,
-                             String athleteSurname, String email, Gender gender, LocalDate dob,
-                             String boxClub, String country, Integer bibNumber, boolean waiver) {}
-
             List<ParsedRow> parsedRows = new ArrayList<>();
             for (int idx = 1; idx < records.size(); idx++) {
                 CsvRecord rec = records.get(idx);
@@ -110,101 +124,68 @@ public class CsvService {
                     if (divisionName == null || divisionName.isBlank()) {
                         throw new IllegalArgumentException("Missing division");
                     }
+                    String trimmedDivisionName = divisionName.trim();
+                    if (trimmedDivisionName.length() > 150) {
+                        throw new IllegalArgumentException("Division name exceeds maximum length of 150 characters");
+                    }
                     if (displayName == null || displayName.isBlank()) {
                         throw new IllegalArgumentException("Missing display_name or athlete name/surname");
                     }
+                    String trimmedDisplayName = displayName.trim();
+                    if (trimmedDisplayName.length() > 200) {
+                        throw new IllegalArgumentException("display_name exceeds maximum length of 200 characters");
+                    }
 
-                    String email = getCol(values, col, "email");
+                    String rawEmail = getCol(values, col, "email");
+                    String email = (rawEmail != null && !rawEmail.isBlank()) ? rawEmail.trim() : null;
+                    if (email != null) {
+                        Set<ConstraintViolation<EmailProbe>> emailViolations = validator.validate(new EmailProbe(email));
+                        if (!emailViolations.isEmpty()) {
+                            throw new IllegalArgumentException("Invalid email '" + email + "'");
+                        }
+                    }
+
                     String genderStr = getCol(values, col, "gender");
                     Gender gender = (genderStr != null && !genderStr.isBlank())
                             ? Gender.valueOf(genderStr.trim().toUpperCase(Locale.ROOT))
                             : null;
                     String dobStr = getCol(values, col, "date_of_birth");
                     LocalDate dob = (dobStr != null && !dobStr.isBlank()) ? LocalDate.parse(dobStr.trim()) : null;
+                    if (dob != null && dob.isAfter(LocalDate.now())) {
+                        throw new IllegalArgumentException("date_of_birth cannot be in the future");
+                    }
                     String boxClub = getCol(values, col, "box_club");
                     String country = getCol(values, col, "country");
                     String bibStr = getCol(values, col, "bib_number");
                     Integer bib = (bibStr != null && !bibStr.isBlank()) ? Integer.parseInt(bibStr.trim()) : null;
+                    if (bib != null && bib < 1) {
+                        throw new IllegalArgumentException("bib_number must be at least 1");
+                    }
                     String waiverStr = getCol(values, col, "waiver_accepted");
                     boolean waiver = waiverStr == null || waiverStr.isBlank() || Boolean.parseBoolean(waiverStr.trim());
 
-                    parsedRows.add(new ParsedRow(rec.startLine(), divisionName.trim(), displayName.trim(),
-                            athleteName, athleteSurname, email != null ? email.trim() : null, gender, dob, boxClub, country, bib, waiver));
+                    parsedRows.add(new ParsedRow(rec.startLine(), trimmedDivisionName, trimmedDisplayName,
+                            athleteName, athleteSurname, email, gender, dob, boxClub, country, bib, waiver));
                 } catch (Exception ex) {
                     skipped++;
                     errors.add("Row " + rec.startLine() + ": " + ex.getMessage());
                 }
             }
 
-            // Group rows for team divisions vs individual divisions (isolate per-row division creation errors)
+            // Group rows without eagerly auto-creating divisions (so failed imports never leave orphan divisions)
             Map<String, List<ParsedRow>> grouped = new LinkedHashMap<>();
             for (ParsedRow r : parsedRows) {
-                try {
-                    if (r.divisionName().length() > 150) {
-                        throw new IllegalArgumentException("Division name exceeds maximum length of 150 characters");
-                    }
-                    Division division = divisionRepository.findByNameIgnoreCase(r.divisionName())
-                            .orElseGet(() -> divisionRepository.save(new Division(r.divisionName())));
-                    String groupKey = division.getTeamSize() > 1
-                            ? division.getId() + "::" + r.displayName().toLowerCase(Locale.ROOT)
-                            : division.getId() + "::row-" + r.lineNum();
-                    grouped.computeIfAbsent(groupKey, k -> new ArrayList<>()).add(r);
-                } catch (Exception ex) {
-                    skipped++;
-                    errors.add("Row " + r.lineNum() + ": " + ex.getMessage());
-                }
+                Optional<Division> existingDiv = divisionRepository.findByNameIgnoreCase(r.divisionName());
+                String groupKey = (existingDiv.isPresent() && existingDiv.get().getTeamSize() > 1)
+                        ? "div:" + existingDiv.get().getId() + "::" + r.displayName().toLowerCase(Locale.ROOT)
+                        : "row:" + r.lineNum() + "::" + r.divisionName().toLowerCase(Locale.ROOT);
+                grouped.computeIfAbsent(groupKey, k -> new ArrayList<>()).add(r);
             }
 
             for (List<ParsedRow> group : grouped.values()) {
                 ParsedRow first = group.get(0);
                 try {
-                    Division division = divisionRepository.findByNameIgnoreCase(first.divisionName())
-                            .orElseThrow();
-                    List<MemberInput> members = new ArrayList<>();
-                    Set<String> seenEmailsInGroup = new HashSet<>();
-                    for (int i = 0; i < group.size(); i++) {
-                        ParsedRow r = group.get(i);
-                        if (r.athleteName() != null && !r.athleteName().isBlank()
-                                && r.athleteSurname() != null && !r.athleteSurname().isBlank()) {
-                            Optional<Athlete> matched = Optional.empty();
-                            if (r.email() != null && !r.email().isBlank()) {
-                                String normalizedEmail = r.email().trim().toLowerCase(Locale.ROOT);
-                                if (!seenEmailsInGroup.add(normalizedEmail)) {
-                                    throw new BadRequestException("Duplicate athlete email '" + r.email() + "' within team entry '" + first.displayName() + "'");
-                                }
-                                List<Athlete> emailMatches = athleteRepository.findAllByEmailIgnoreCaseOrderByIdAsc(r.email());
-                                if (!emailMatches.isEmpty()) {
-                                    matched = emailMatches.stream()
-                                            .filter(a -> participantMemberRepository.existsByAthleteIdAndParticipantDivisionId(a.getId(), division.getId()))
-                                            .findFirst()
-                                            .or(() -> Optional.of(emailMatches.get(0)));
-                                }
-                            }
-                            if (matched.isPresent()) {
-                                members.add(new MemberInput(matched.get().getId(), null, i == 0));
-                            } else {
-                                members.add(new MemberInput(
-                                        null,
-                                        new AthleteRequest(
-                                                r.athleteName(), r.athleteSurname(), r.email(), r.gender(),
-                                                r.dob(), r.boxClub(), r.country(), null, null, null
-                                        ),
-                                        i == 0
-                                ));
-                            }
-                        }
-                    }
-
-                    participantService.register(new RegisterParticipantRequest(
-                            division.getId(),
-                            first.displayName(),
-                            first.bibNumber(),
-                            first.boxClub(),
-                            first.country(),
-                            first.waiver(),
-                            null,
-                            members.isEmpty() ? null : members
-                    ));
+                    registerGroupAtomically(group);
                     imported++;
                 } catch (Exception ex) {
                     skipped += group.size();
@@ -216,6 +197,100 @@ public class CsvService {
         }
 
         return new CsvImportResult(totalRows, imported, skipped, errors);
+    }
+
+    private void registerGroupAtomically(List<ParsedRow> group) {
+        ParsedRow first = group.get(0);
+        int maxAttempts = 8;
+        for (int attempt = 1; attempt <= maxAttempts; attempt++) {
+            boolean existedBefore = divisionRepository.findByNameIgnoreCase(first.divisionName()).isPresent();
+            try {
+                transactionTemplate.executeWithoutResult(status -> {
+                    Division division = divisionRepository.findByNameIgnoreCase(first.divisionName())
+                            .orElseGet(() -> divisionRepository.saveAndFlush(new Division(first.divisionName())));
+                    registerGroupInDivision(division, group);
+                });
+                return;
+            } catch (DataIntegrityViolationException | CannotAcquireLockException ex) {
+                if (!existedBefore && attempt < maxAttempts) {
+                    if (divisionRepository.findByNameIgnoreCase(first.divisionName()).isEmpty()) {
+                        try {
+                            Thread.sleep(15L * attempt);
+                        } catch (InterruptedException ie) {
+                            Thread.currentThread().interrupt();
+                            throw ex;
+                        }
+                    }
+                    continue;
+                }
+                throw ex;
+            }
+        }
+    }
+
+    private void registerGroupInDivision(Division division, List<ParsedRow> group) {
+        ParsedRow first = group.get(0);
+        List<MemberInput> members = new ArrayList<>();
+        Set<String> seenEmailsInGroup = new HashSet<>();
+        for (int i = 0; i < group.size(); i++) {
+            ParsedRow r = group.get(i);
+            if (r.athleteName() != null && !r.athleteName().isBlank()
+                    && r.athleteSurname() != null && !r.athleteSurname().isBlank()) {
+                Optional<Athlete> matched = Optional.empty();
+                if (r.email() != null && !r.email().isBlank()) {
+                    String normalizedEmail = r.email().trim().toLowerCase(Locale.ROOT);
+                    if (!seenEmailsInGroup.add(normalizedEmail)) {
+                        throw new BadRequestException("Duplicate athlete email '" + r.email() + "' within team entry '" + first.displayName() + "'");
+                    }
+                    List<Athlete> emailMatches = athleteRepository.findAllByEmailIgnoreCaseOrderByIdAsc(r.email());
+                    if (!emailMatches.isEmpty()) {
+                        matched = emailMatches.stream()
+                                .filter(a -> participantMemberRepository.existsByAthleteIdAndParticipantDivisionId(a.getId(), division.getId()))
+                                .findFirst()
+                                .or(() -> Optional.of(emailMatches.get(0)));
+                    }
+                }
+                if (matched.isPresent()) {
+                    members.add(new MemberInput(matched.get().getId(), null, i == 0));
+                } else {
+                    members.add(new MemberInput(
+                            null,
+                            new AthleteRequest(
+                                    r.athleteName(), r.athleteSurname(), r.email(), r.gender(),
+                                    r.dob(), r.boxClub(), r.country(), null, null, null
+                            ),
+                            i == 0
+                    ));
+                }
+            }
+        }
+
+        boolean requiresMembers = division.getTeamSize() > 1
+                || division.getGenderRule() != GenderRule.ANY
+                || division.getMinAge() != null
+                || division.getMaxAge() != null;
+        if (members.isEmpty() && requiresMembers) {
+            throw new BadRequestException("Division '" + division.getName()
+                    + "' requires " + division.getTeamSize() + " athlete member(s) with athlete_name and athlete_surname");
+        }
+
+        RegisterParticipantRequest registerReq = new RegisterParticipantRequest(
+                division.getId(),
+                first.displayName(),
+                first.bibNumber(),
+                first.boxClub(),
+                first.country(),
+                first.waiver(),
+                null,
+                members.isEmpty() ? null : members
+        );
+        Set<ConstraintViolation<RegisterParticipantRequest>> violations = validator.validate(registerReq);
+        if (!violations.isEmpty()) {
+            ConstraintViolation<RegisterParticipantRequest> v = violations.iterator().next();
+            throw new BadRequestException(v.getPropertyPath() + ": " + v.getMessage());
+        }
+
+        participantService.register(registerReq);
     }
 
     @Transactional(readOnly = true)
@@ -280,6 +355,9 @@ public class CsvService {
 
     @Transactional(readOnly = true)
     public String exportWorkoutScoresCsv(Long workoutId) {
+        if (!workoutRepository.existsById(workoutId)) {
+            throw new ResourceNotFoundException("Workout not found: " + workoutId);
+        }
         boolean isStaff = AuthContext.current().atLeast(Role.JUDGE);
         EventConfig config = isStaff ? null : eventConfigService.getOrCreateEntity();
         Instant now = isStaff ? null : Instant.now();
