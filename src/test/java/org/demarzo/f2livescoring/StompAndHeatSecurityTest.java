@@ -21,13 +21,19 @@ import org.springframework.messaging.simp.stomp.*;
 import org.springframework.test.annotation.DirtiesContext;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.MvcResult;
+import org.springframework.web.socket.TextMessage;
 import org.springframework.web.socket.WebSocketHttpHeaders;
+import org.springframework.web.socket.WebSocketSession;
 import org.springframework.web.socket.client.standard.StandardWebSocketClient;
+import org.springframework.web.socket.handler.TextWebSocketHandler;
 import org.springframework.web.socket.messaging.WebSocketStompClient;
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.ObjectMapper;
 
 import java.lang.reflect.Type;
+import java.net.URI;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
@@ -377,6 +383,62 @@ class StompAndHeatSecurityTest {
                         .andExpect(status().isOk())
                         .andReturn().getResponse().getContentAsString());
         assertThat(overlay.get("activeHeat").get("lanes").get(0).get("judgeCode").isNull()).isTrue();
+    }
+
+    @Test
+    void stomp12StompHandshakeFrameAuthenticatesValidKeysAndRejectsInvalidKeys() throws Exception {
+        // 1. Invalid API key over STOMP 1.2 'STOMP' frame must NOT return CONNECTED
+        List<String> badKeyFrames = sendRawStompFrames(
+                "STOMP\naccept-version:1.2\nhost:localhost\nX-API-Key:completely-invalid-key\n\n\u0000"
+        );
+        assertThat(badKeyFrames).noneSatisfy(f -> assertThat(f).startsWith("CONNECTED"));
+
+        // 2. Valid JUDGE key over STOMP 1.2 'STOMP' frame must authenticate StompPrincipal for /topic/judge-notes
+        List<String> validJudgeFrames = sendRawStompFrames(
+                "STOMP\naccept-version:1.2\nhost:localhost\nX-API-Key:" + JUDGE_KEY + "\n\n\u0000",
+                "SUBSCRIBE\nid:sub-0\ndestination:/topic/judge-notes\nreceipt:r-1\n\n\u0000"
+        );
+        assertThat(validJudgeFrames).anySatisfy(f -> assertThat(f).startsWith("CONNECTED"));
+        assertThat(validJudgeFrames).noneSatisfy(f -> assertThat(f).startsWith("ERROR"));
+    }
+
+    private List<String> sendRawStompFrames(String... frames) throws Exception {
+        BlockingQueue<String> inbound = new LinkedBlockingQueue<>();
+        StandardWebSocketClient client = new StandardWebSocketClient();
+        WebSocketSession wsSession = client.execute(
+                new TextWebSocketHandler() {
+                    @Override
+                    protected void handleTextMessage(WebSocketSession session, TextMessage message) {
+                        inbound.offer(message.getPayload().replace("\u0000", ""));
+                    }
+                },
+                new WebSocketHttpHeaders(),
+                URI.create("ws://localhost:" + port + "/ws")
+        ).get(5, TimeUnit.SECONDS);
+
+        List<String> received = new ArrayList<>();
+        try {
+            for (int i = 0; i < frames.length; i++) {
+                if (!wsSession.isOpen()) {
+                    break;
+                }
+                wsSession.sendMessage(new TextMessage(frames[i]));
+                String reply = inbound.poll(1500, TimeUnit.MILLISECONDS);
+                if (reply != null) {
+                    received.add(reply);
+                }
+            }
+            // Drain any trailing frame briefly
+            String extra = inbound.poll(300, TimeUnit.MILLISECONDS);
+            if (extra != null) {
+                received.add(extra);
+            }
+        } finally {
+            if (wsSession.isOpen()) {
+                wsSession.close();
+            }
+        }
+        return received;
     }
 
     private long seedActiveHeat() throws Exception {

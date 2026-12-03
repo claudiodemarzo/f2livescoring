@@ -35,7 +35,7 @@ public class StompAuthChannelInterceptor implements ChannelInterceptor {
         }
 
         StompCommand command = accessor.getCommand();
-        if (StompCommand.CONNECT.equals(command)) {
+        if (StompCommand.CONNECT.equals(command) || StompCommand.STOMP.equals(command)) {
             AuthPrincipal principal = apiKeyService.resolve(
                     accessor.getFirstNativeHeader(ApiKeyService.HEADER_API_KEY),
                     accessor.getFirstNativeHeader(ApiKeyService.HEADER_AUTHORIZATION),
@@ -43,7 +43,7 @@ public class StompAuthChannelInterceptor implements ChannelInterceptor {
                     accessor.getFirstNativeHeader(ApiKeyService.HEADER_ACTOR)
             );
             accessor.setUser(new StompPrincipal(principal));
-            log.debug("STOMP CONNECT authenticated as role={}, actor={}", principal.role(), principal.actor());
+            log.debug("STOMP {} authenticated as role={}, actor={}", command, principal.role(), principal.actor());
         } else if (StompCommand.SUBSCRIBE.equals(command)) {
             String raw = accessor.getDestination() != null ? accessor.getDestination().trim() : null;
             String normalized = normalizeDestination(raw);
