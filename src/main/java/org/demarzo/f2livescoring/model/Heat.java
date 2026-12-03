@@ -15,7 +15,10 @@ import java.util.List;
 @Setter
 @NoArgsConstructor
 @Entity
-@Table(name = "heat")
+@Table(
+        name = "heat",
+        uniqueConstraints = @UniqueConstraint(name = "uq_heat_workout_number", columnNames = {"workout_id", "heat_number"})
+)
 public class Heat {
 
     @Id

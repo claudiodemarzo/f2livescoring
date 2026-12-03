@@ -20,4 +20,15 @@ public interface HeatLaneRepository extends JpaRepository<HeatLane, Long> {
     List<HeatLane> findAllByParticipantIdOrderByHeatScheduledStartTimeAsc(Long participantId);
     List<HeatLane> findAllByJudgeIdOrderByHeatScheduledStartTimeAsc(Long judgeId);
     List<HeatLane> findAllByHeatIdOrderByLaneNumberAsc(Long heatId);
+
+    @Query("select distinct l.participant.id from HeatLane l where l.heat.workout.id = :workoutId and l.participant is not null")
+    List<Long> findParticipantIdsByWorkoutId(@Param("workoutId") Long workoutId);
+
+    @Query("""
+        select count(l) > 0 from HeatLane l
+        where l.heat.arena.id = :arenaId
+          and l.laneNumber > :maxLaneNumber
+          and (l.participant is not null or l.judge is not null)
+        """)
+    boolean existsOccupiedLaneAbove(@Param("arenaId") Long arenaId, @Param("maxLaneNumber") int maxLaneNumber);
 }

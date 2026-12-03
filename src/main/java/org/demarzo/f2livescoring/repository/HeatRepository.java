@@ -18,6 +18,21 @@ public interface HeatRepository extends JpaRepository<Heat, Long> {
     List<Heat> findAllByWorkoutDivisionIdOrderByScheduledStartTimeAscHeatNumberAsc(Long divisionId);
     List<Heat> findAllByStatusInOrderByScheduledStartTimeAscHeatNumberAsc(List<HeatStatus> statuses);
 
+    @Query("select coalesce(max(h.heatNumber), 0) from Heat h where h.workout.id = :workoutId")
+    int findMaxHeatNumberByWorkoutId(@Param("workoutId") Long workoutId);
+
+    boolean existsByWorkoutIdAndHeatNumber(Long workoutId, int heatNumber);
+
+    boolean existsByWorkoutIdAndHeatNumberAndIdNot(Long workoutId, int heatNumber, Long id);
+
+    @Query("""
+        select distinct h from Heat h
+        left join fetch h.lanes l
+        left join fetch l.judge j
+        where h.scheduledStartTime is not null
+        """)
+    List<Heat> findAllWithScheduledTimeAndLanes();
+
     @Lock(LockModeType.PESSIMISTIC_WRITE)
     @Query("select h from Heat h where h.id = :id")
     Optional<Heat> findByIdForUpdate(@Param("id") Long id);

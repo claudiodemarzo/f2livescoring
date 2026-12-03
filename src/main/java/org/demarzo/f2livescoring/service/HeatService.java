@@ -66,7 +66,12 @@ public class HeatService {
         } else {
             heats = heatRepository.findAllByOrderByScheduledStartTimeAscHeatNumberAsc();
         }
-        return heats.stream().map(this::toResponse).toList();
+        return heats.stream()
+                .filter(h -> workoutId == null || h.getWorkout().getId().equals(workoutId))
+                .filter(h -> arenaId == null || h.getArena().getId().equals(arenaId))
+                .filter(h -> divisionId == null || h.getWorkout().getDivision().getId().equals(divisionId))
+                .map(this::toResponse)
+                .toList();
     }
 
     @Transactional(readOnly = true)
@@ -81,8 +86,11 @@ public class HeatService {
         Arena arena = arenaRepository.findById(req.arenaId())
                 .orElseThrow(() -> new ResourceNotFoundException("Arena not found: " + req.arenaId()));
 
-        List<Heat> existing = heatRepository.findAllByWorkoutIdOrderByHeatNumberAsc(workout.getId());
-        int heatNumber = req.heatNumber() != null ? req.heatNumber() : existing.size() + 1;
+        int maxHeatNumber = heatRepository.findMaxHeatNumberByWorkoutId(workout.getId());
+        int heatNumber = req.heatNumber() != null ? req.heatNumber() : maxHeatNumber + 1;
+        if (heatRepository.existsByWorkoutIdAndHeatNumber(workout.getId(), heatNumber)) {
+            throw new ConflictException("Heat number " + heatNumber + " already exists for workout " + workout.getId());
+        }
 
         Heat heat = new Heat();
         heat.setWorkout(workout);
@@ -112,9 +120,23 @@ public class HeatService {
         if (req.arenaId() != null && !req.arenaId().equals(heat.getArena().getId())) {
             Arena arena = arenaRepository.findById(req.arenaId())
                     .orElseThrow(() -> new ResourceNotFoundException("Arena not found: " + req.arenaId()));
+            boolean hasOccupiedOverflow = heat.getLanes().stream()
+                    .anyMatch(l -> l.getLaneNumber() > arena.getLaneCount()
+                            && (l.getParticipant() != null || l.getJudge() != null));
+            if (hasOccupiedOverflow) {
+                throw new ConflictException("Cannot move heat to arena '" + arena.getName()
+                        + "' (" + arena.getLaneCount() + " lanes) because occupied lanes exist beyond lane " + arena.getLaneCount());
+            }
+            heat.getLanes().removeIf(l -> l.getLaneNumber() > arena.getLaneCount()
+                    && l.getParticipant() == null && l.getJudge() == null);
             heat.setArena(arena);
         }
-        if (req.heatNumber() != null) {
+        if (req.heatNumber() != null && req.heatNumber() != heat.getHeatNumber()) {
+            if (heatRepository.existsByWorkoutIdAndHeatNumberAndIdNot(
+                    heat.getWorkout().getId(), req.heatNumber(), heat.getId())) {
+                throw new ConflictException("Heat number " + req.heatNumber()
+                        + " already exists for workout " + heat.getWorkout().getId());
+            }
             heat.setHeatNumber(req.heatNumber());
         }
         if (req.name() != null && !req.name().isBlank()) {
@@ -135,6 +157,9 @@ public class HeatService {
     @Transactional
     public void delete(Long id) {
         Heat heat = getEntity(id);
+        if (heat.getStatus() != HeatStatus.SCHEDULED && heat.getStatus() != HeatStatus.WARMUP) {
+            throw new ConflictException("Cannot delete heat in status " + heat.getStatus());
+        }
         heatRepository.delete(heat);
     }
 
@@ -167,15 +192,25 @@ public class HeatService {
         }
 
         boolean onlyCheckedIn = Boolean.TRUE.equals(req.onlyCheckedIn());
-        List<Participant> eligible = new ArrayList<>(participantRepository
+        List<Participant> divisionEligible = participantRepository
                 .findAllByDivisionIdAndStatusOrderByBibNumberAscDisplayNameAsc(workout.getDivision().getId(), ParticipantStatus.APPROVED)
                 .stream()
                 .filter(p -> p.getCutAfterEventNumber() == null || p.getCutAfterEventNumber() >= workout.getEventNumber())
                 .filter(p -> !onlyCheckedIn || p.isCheckedIn())
+                .toList();
+
+        if (divisionEligible.isEmpty()) {
+            throw new BadRequestException("No eligible participants found in division '" + workout.getDivision().getName() + "'");
+        }
+
+        Set<Long> alreadyScheduledIds = new HashSet<>(heatLaneRepository.findParticipantIdsByWorkoutId(workout.getId()));
+        List<Participant> eligible = new ArrayList<>(divisionEligible.stream()
+                .filter(p -> !alreadyScheduledIds.contains(p.getId()))
                 .toList());
 
         if (eligible.isEmpty()) {
-            throw new BadRequestException("No eligible participants found in division '" + workout.getDivision().getName() + "'");
+            throw new ConflictException("All eligible participants are already assigned to heats for workout " + workout.getId()
+                    + "; set replaceExisting=true to regenerate");
         }
 
         SeedingStrategy strategy = req.seedingStrategy() != null ? req.seedingStrategy() : SeedingStrategy.LEADERBOARD_ASC;
@@ -187,24 +222,31 @@ public class HeatService {
         boolean autoJudges = Boolean.TRUE.equals(req.autoAssignJudges());
 
         List<Judge> availableJudges = autoJudges ? judgeRepository.findAllByActiveTrueOrderBySurnameAscNameAsc() : List.of();
-        int existingCount = heatRepository.findAllByWorkoutIdOrderByHeatNumberAsc(workout.getId()).size();
+        List<Heat> scheduledHeatsForOverlap = autoJudges
+                ? new ArrayList<>(heatRepository.findAllWithScheduledTimeAndLanes())
+                : List.of();
+        int baseHeatNumber = heatRepository.findMaxHeatNumberByWorkoutId(workout.getId());
 
         int numHeats = (int) Math.ceil((double) ordered.size() / lanesPerHeat);
+        int remainder = ordered.size() % lanesPerHeat;
+        int cursorIndex = 0;
         List<Heat> created = new ArrayList<>();
         LocalDateTime cursorTime = req.firstHeatStartTime();
 
-        // Partition participants into heats; for LEADERBOARD_ASC, lowest ranks go in Heat 1, top ranks in final Heat
+        // Partition participants into heats; for LEADERBOARD_ASC, place partial remainder in Heat 1 so final Heat is full
         for (int hIdx = 0; hIdx < numHeats; hIdx++) {
-            int start = hIdx * lanesPerHeat;
-            int end = Math.min(start + lanesPerHeat, ordered.size());
-            List<Participant> heatBatch = new ArrayList<>(ordered.subList(start, end));
+            int batchSize = (strategy == SeedingStrategy.LEADERBOARD_ASC && remainder != 0 && hIdx == 0)
+                    ? remainder
+                    : Math.min(lanesPerHeat, ordered.size() - cursorIndex);
+            List<Participant> heatBatch = new ArrayList<>(ordered.subList(cursorIndex, cursorIndex + batchSize));
+            cursorIndex += batchSize;
 
             // For center-lane placement, sort batch best-first so the #1 seed of this heat lands in the center lane
             if (strategy == SeedingStrategy.LEADERBOARD_ASC) {
                 Collections.reverse(heatBatch);
             }
 
-            int heatNumber = existingCount + hIdx + 1;
+            int heatNumber = baseHeatNumber + hIdx + 1;
             Heat heat = new Heat();
             heat.setWorkout(workout);
             heat.setArena(arena);
@@ -224,6 +266,10 @@ public class HeatService {
                 participantByLane.put(lanePlacementOrder.get(i), heatBatch.get(i));
             }
 
+            List<Judge> freeJudgesForHeat = autoJudges
+                    ? findAvailableJudgesForWindow(availableJudges, scheduledHeatsForOverlap, cursorTime, durationMinutes)
+                    : List.of();
+
             int judgeIdx = 0;
             for (int laneNum = 1; laneNum <= lanesPerHeat; laneNum++) {
                 HeatLane lane = new HeatLane();
@@ -231,18 +277,54 @@ public class HeatService {
                 lane.setLiveStatus(LaneLiveStatus.WAITING);
                 Participant assigned = participantByLane.get(laneNum);
                 lane.setParticipant(assigned);
-                if (assigned != null && !availableJudges.isEmpty()) {
-                    lane.setJudge(availableJudges.get(judgeIdx % availableJudges.size()));
+                if (assigned != null && judgeIdx < freeJudgesForHeat.size()) {
+                    lane.setJudge(freeJudgesForHeat.get(judgeIdx));
                     judgeIdx++;
                 }
                 heat.addLane(lane);
             }
 
-            created.add(heatRepository.save(heat));
+            Heat saved = heatRepository.save(heat);
+            created.add(saved);
+            if (autoJudges) {
+                scheduledHeatsForOverlap.add(saved);
+            }
             cursorTime = cursorTime.plusMinutes(durationMinutes + changeoverMinutes);
         }
 
         return created.stream().map(this::toResponse).toList();
+    }
+
+    private List<Judge> findAvailableJudgesForWindow(
+            List<Judge> activeJudges,
+            List<Heat> scheduledHeats,
+            LocalDateTime windowStart,
+            int durationMinutes
+    ) {
+        if (activeJudges.isEmpty()) {
+            return List.of();
+        }
+        Set<Long> busyJudgeIds = new HashSet<>();
+        if (windowStart != null) {
+            LocalDateTime windowEnd = windowStart.plusMinutes(Math.max(1, durationMinutes));
+            for (Heat existing : scheduledHeats) {
+                LocalDateTime existingStart = existing.getScheduledStartTime();
+                if (existingStart == null) {
+                    continue;
+                }
+                LocalDateTime existingEnd = existingStart.plusMinutes(Math.max(1, existing.getDurationMinutes()));
+                if (windowStart.isBefore(existingEnd) && existingStart.isBefore(windowEnd)) {
+                    for (HeatLane lane : existing.getLanes()) {
+                        if (lane.getJudge() != null) {
+                            busyJudgeIds.add(lane.getJudge().getId());
+                        }
+                    }
+                }
+            }
+        }
+        return activeJudges.stream()
+                .filter(j -> !busyJudgeIds.contains(j.getId()))
+                .toList();
     }
 
     @Transactional
@@ -258,12 +340,18 @@ public class HeatService {
             targets = heatRepository.findAllByOrderByScheduledStartTimeAscHeatNumberAsc();
         }
 
-        for (Heat heat : targets) {
+        List<Heat> eligibleTargets = targets.stream()
+                .filter(h -> req.workoutId() == null || h.getWorkout().getId().equals(req.workoutId()))
+                .filter(h -> req.arenaId() == null || h.getArena().getId().equals(req.arenaId()))
+                .filter(h -> h.getStatus() == HeatStatus.SCHEDULED || h.getStatus() == HeatStatus.WARMUP)
+                .toList();
+
+        for (Heat heat : eligibleTargets) {
             if (heat.getScheduledStartTime() != null) {
                 heat.setScheduledStartTime(heat.getScheduledStartTime().plusMinutes(req.shiftMinutes()));
             }
         }
-        return heatRepository.saveAll(targets).stream().map(this::toResponse).toList();
+        return heatRepository.saveAll(eligibleTargets).stream().map(this::toResponse).toList();
     }
 
     @Transactional
