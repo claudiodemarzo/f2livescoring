@@ -2,6 +2,7 @@ package org.demarzo.f2livescoring.service;
 
 import lombok.RequiredArgsConstructor;
 import org.demarzo.f2livescoring.dto.EventConfigDtos.*;
+import org.demarzo.f2livescoring.exception.BadRequestException;
 import org.demarzo.f2livescoring.exception.ConflictException;
 import org.demarzo.f2livescoring.exception.ResourceNotFoundException;
 import org.demarzo.f2livescoring.model.CustomRegistrationField;
@@ -60,6 +61,9 @@ public class EventConfigService {
             config.setScoringSystem(req.scoringSystem());
         }
         if (req.highPointTable() != null) {
+            if (req.highPointTable().stream().anyMatch(v -> v == null || v < 0)) {
+                throw new BadRequestException("highPointTable must not contain null or negative values");
+            }
             config.setHighPointTableJson(req.highPointTable().isEmpty() ? null : jsonHelper.toJson(req.highPointTable()));
         }
         if (req.highPointMax() != null) {

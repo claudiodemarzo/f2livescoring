@@ -29,7 +29,7 @@ public final class EventConfigDtos {
             String rulebookUrl,
             String rulebookText,
             ScoringSystem scoringSystem,
-            List<Integer> highPointTable,
+            List<@NotNull @Min(0) Integer> highPointTable,
             @Min(1) Integer highPointMax,
             @Min(1) Integer highPointStep,
             TiebreakStrategy tiebreakStrategy,

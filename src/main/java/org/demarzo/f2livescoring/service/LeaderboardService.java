@@ -26,12 +26,6 @@ public class LeaderboardService {
             ParticipantStatus.DISQUALIFIED
     );
 
-    private static final Set<ScoreStatus> PUBLIC_SCORE_STATUSES = EnumSet.of(
-            ScoreStatus.VALIDATED,
-            ScoreStatus.LOCKED,
-            ScoreStatus.UNDER_APPEAL
-    );
-
     private static final Set<ScoreStatus> STAFF_SCORE_STATUSES = EnumSet.of(
             ScoreStatus.SUBMITTED,
             ScoreStatus.ATHLETE_CONFIRMED,
@@ -49,10 +43,23 @@ public class LeaderboardService {
 
     @Transactional(readOnly = true)
     public DivisionLeaderboardResponse getDivisionLeaderboard(Long divisionId, boolean includeUnpublished) {
+        return getDivisionLeaderboard(divisionId, includeUnpublished, null);
+    }
+
+    @Transactional(readOnly = true)
+    public DivisionLeaderboardResponse getDivisionLeaderboard(Long divisionId, boolean includeUnpublished, Integer maxEventNumber) {
         Division division = divisionRepository.findById(divisionId)
                 .orElseThrow(() -> new ResourceNotFoundException("Division not found: " + divisionId));
         EventConfig config = eventConfigService.getOrCreateEntity();
         Instant now = Instant.now();
+
+        Integer effectiveMaxEventNumber = maxEventNumber;
+        if (effectiveMaxEventNumber == null && !includeUnpublished && config.isLeaderboardFrozen()) {
+            effectiveMaxEventNumber = config.getFrozenAfterEventNumber() != null
+                    ? config.getFrozenAfterEventNumber()
+                    : Integer.MIN_VALUE;
+        }
+        final Integer cutVisibilityCeiling = effectiveMaxEventNumber;
 
         ScoringSystem scoringSystem = division.getScoringSystemOverride() != null
                 ? division.getScoringSystemOverride()
@@ -71,6 +78,7 @@ public class LeaderboardService {
         List<Workout> workouts = workoutRepository.findAllByDivisionIdOrderByEventNumberAsc(divisionId)
                 .stream()
                 .filter(w -> isWorkoutVisible(w, config, includeUnpublished, now))
+                .filter(w -> maxEventNumber == null || w.getEventNumber() <= maxEventNumber)
                 .toList();
 
         List<ScoredBlockRef> scoredBlocks = new ArrayList<>();
@@ -85,10 +93,12 @@ public class LeaderboardService {
             }
         }
 
-        Set<ScoreStatus> allowedScoreStatuses = includeUnpublished ? STAFF_SCORE_STATUSES : PUBLIC_SCORE_STATUSES;
         Map<Long, Map<Long, Score>> scoresByBlockAndParticipant = new HashMap<>();
         for (Score s : scoreRepository.findAllByWorkoutDivisionId(divisionId)) {
-            if (!allowedScoreStatuses.contains(s.getStatus())) {
+            boolean allowed = includeUnpublished
+                    ? STAFF_SCORE_STATUSES.contains(s.getStatus())
+                    : isScorePubliclyVisible(s);
+            if (!allowed) {
                 continue;
             }
             scoresByBlockAndParticipant
@@ -109,19 +119,26 @@ public class LeaderboardService {
             Map<Long, Score> blockScores = scoresByBlockAndParticipant.getOrDefault(block.getId(), Collections.emptyMap());
 
             List<Participant> eligible = participants.stream()
-                    .filter(p -> p.getCutAfterEventNumber() == null || p.getCutAfterEventNumber() >= workout.getEventNumber())
+                    .filter(p -> {
+                        Integer effCut = effectiveCutAfterEvent(p, cutVisibilityCeiling);
+                        return effCut == null || effCut >= workout.getEventNumber();
+                    })
                     .toList();
 
-            // Check if any eligible participant has a score in this block
-            List<Score> presentScores = new ArrayList<>();
+            // Check if any eligible participant has a score in this block; exclude DISQUALIFIED from active rank slots
+            boolean anyScorePresent = false;
+            List<Score> rankedScores = new ArrayList<>();
             for (Participant p : eligible) {
                 Score s = blockScores.get(p.getId());
                 if (s != null) {
-                    presentScores.add(s);
+                    anyScorePresent = true;
+                    if (p.getStatus() != ParticipantStatus.DISQUALIFIED) {
+                        rankedScores.add(s);
+                    }
                 }
             }
 
-            if (presentScores.isEmpty()) {
+            if (!anyScorePresent) {
                 // Future / unscored block: record empty placeholder without affecting points
                 for (Participant p : participants) {
                     accByParticipant.get(p.getId()).placements.add(new BlockPlacement(
@@ -131,15 +148,15 @@ public class LeaderboardService {
                 continue;
             }
 
-            presentScores.sort((a, b) -> compareScores(a, b, block));
+            rankedScores.sort((a, b) -> compareScores(a, b, block));
 
             Map<Long, Integer> rankByParticipant = new HashMap<>();
             int validRankCount = 0;
-            for (int i = 0; i < presentScores.size(); i++) {
-                Score curr = presentScores.get(i);
+            for (int i = 0; i < rankedScores.size(); i++) {
+                Score curr = rankedScores.get(i);
                 int rank;
-                if (i > 0 && compareScores(presentScores.get(i - 1), curr, block) == 0) {
-                    rank = rankByParticipant.get(presentScores.get(i - 1).getParticipant().getId());
+                if (i > 0 && compareScores(rankedScores.get(i - 1), curr, block) == 0) {
+                    rank = rankByParticipant.get(rankedScores.get(i - 1).getParticipant().getId());
                 } else {
                     rank = i + 1;
                 }
@@ -154,7 +171,8 @@ public class LeaderboardService {
 
             for (Participant p : participants) {
                 ParticipantAccumulator acc = accByParticipant.get(p.getId());
-                boolean cutBefore = p.getCutAfterEventNumber() != null && p.getCutAfterEventNumber() < workout.getEventNumber();
+                Integer effCut = effectiveCutAfterEvent(p, cutVisibilityCeiling);
+                boolean cutBefore = effCut != null && effCut < workout.getEventNumber();
                 if (cutBefore) {
                     acc.placements.add(new BlockPlacement(
                             block.getId(), ref.label(), null, null, null, null, null, "CUT", null
@@ -172,7 +190,8 @@ public class LeaderboardService {
                     ));
                 } else {
                     boolean bottom = isBottomOutcome(s.getOutcome()) || p.getStatus() == ParticipantStatus.DISQUALIFIED;
-                    int rank = bottom ? Math.max(rankByParticipant.get(p.getId()), missingRank) : rankByParticipant.get(p.getId());
+                    int baseRank = rankByParticipant.getOrDefault(p.getId(), missingRank);
+                    int rank = bottom ? Math.max(baseRank, missingRank) : baseRank;
                     BigDecimal pts = computePoints(rank, bottom, scoringSystem, highPointTable, highPointMax, highPointStep, multiplier);
                     acc.totalPoints = acc.totalPoints.add(pts);
                     acc.rankHistory.add(rank);
@@ -194,7 +213,7 @@ public class LeaderboardService {
         // Overall ranking comparator
         int maxPossibleRank = Math.max(1, participants.size());
         Comparator<ParticipantAccumulator> rankingComparator = (a, b) ->
-                compareOverall(a, b, scoringSystem, tiebreakStrategy, maxPossibleRank);
+                compareOverall(a, b, scoringSystem, tiebreakStrategy, maxPossibleRank, cutVisibilityCeiling);
 
         List<ParticipantAccumulator> sorted = new ArrayList<>(accByParticipant.values());
         sorted.sort(rankingComparator.thenComparing(a -> a.participant.getDisplayName(), String.CASE_INSENSITIVE_ORDER));
@@ -217,6 +236,7 @@ public class LeaderboardService {
         for (int i = 0; i < sorted.size(); i++) {
             ParticipantAccumulator acc = sorted.get(i);
             Participant p = acc.participant;
+            Integer effCut = effectiveCutAfterEvent(p, cutVisibilityCeiling);
             rows.add(new LeaderboardRow(
                     assignedRanks[i],
                     tiedFlags[i],
@@ -226,8 +246,8 @@ public class LeaderboardService {
                     p.getBoxClub(),
                     p.getCountry(),
                     p.getStatus(),
-                    p.getCutAfterEventNumber() != null,
-                    p.getCutAfterEventNumber(),
+                    effCut != null,
+                    effCut,
                     acc.totalPoints.setScale(2, RoundingMode.HALF_UP).stripTrailingZeros(),
                     acc.placements
             ));
@@ -292,6 +312,34 @@ public class LeaderboardService {
                 .orElse(null);
     }
 
+    public boolean isWorkoutPubliclyVisible(Workout w, EventConfig config, Instant now) {
+        return isWorkoutVisible(w, config, false, now);
+    }
+
+    public boolean isScorePubliclyVisible(Score s) {
+        if (s == null || s.getStatus() == null) {
+            return false;
+        }
+        return switch (s.getStatus()) {
+            case VALIDATED, LOCKED -> true;
+            case UNDER_APPEAL -> s.getPreAppealStatus() == ScoreStatus.VALIDATED
+                    || s.getPreAppealStatus() == ScoreStatus.LOCKED
+                    || (s.getPreAppealStatus() == null && s.getValidatedAt() != null);
+            default -> false;
+        };
+    }
+
+    private Integer effectiveCutAfterEvent(Participant p, Integer maxVisibleEventNumber) {
+        Integer cut = p.getCutAfterEventNumber();
+        if (cut == null) {
+            return null;
+        }
+        if (maxVisibleEventNumber != null && cut > maxVisibleEventNumber) {
+            return null;
+        }
+        return cut;
+    }
+
     private boolean isWorkoutVisible(Workout w, EventConfig config, boolean includeUnpublished, Instant now) {
         if (includeUnpublished) {
             return w.getStatus() != WorkoutStatus.ARCHIVED;
@@ -322,17 +370,17 @@ public class LeaderboardService {
     public int compareScores(Score a, Score b, WorkoutBlock block) {
         ScoreType scoreType = block.getScoreType() != null ? block.getScoreType() : ScoreType.REPS;
 
-        int tierA = outcomeTier(a.getOutcome(), scoreType);
-        int tierB = outcomeTier(b.getOutcome(), scoreType);
+        int tierA = outcomeTier(a, scoreType);
+        int tierB = outcomeTier(b, scoreType);
         if (tierA != tierB) {
             return Integer.compare(tierA, tierB);
         }
         if (tierA >= 3) {
-            return 0; // DNS/WD/DQ tied at bottom
+            return 0; // Missing-time COMPLETED (tier 3) or DNS/WD/DQ (tier 4) tie within their tier
         }
 
         if (scoreType == ScoreType.TIME) {
-            if (a.getOutcome() == ScoreOutcome.COMPLETED) {
+            if (a.getOutcome() == null || a.getOutcome() == ScoreOutcome.COMPLETED) {
                 BigDecimal tA = a.getEffectiveTimeSeconds() != null ? a.getEffectiveTimeSeconds() : BigDecimal.valueOf(Long.MAX_VALUE);
                 BigDecimal tB = b.getEffectiveTimeSeconds() != null ? b.getEffectiveTimeSeconds() : BigDecimal.valueOf(Long.MAX_VALUE);
                 return tA.compareTo(tB); // lower time is better
@@ -358,14 +406,18 @@ public class LeaderboardService {
         return compareTiebreak(a.getTiebreakSeconds(), b.getTiebreakSeconds());
     }
 
-    private int outcomeTier(ScoreOutcome outcome, ScoreType scoreType) {
+    private int outcomeTier(Score score, ScoreType scoreType) {
+        ScoreOutcome outcome = score.getOutcome();
         if (outcome == null || outcome == ScoreOutcome.COMPLETED) {
+            if (scoreType == ScoreType.TIME && score.getEffectiveTimeSeconds() == null) {
+                return 3;
+            }
             return 0;
         }
         return switch (outcome) {
             case CAPPED -> scoreType == ScoreType.TIME ? 1 : 0;
             case DNF -> 2;
-            case DNS, WD, DQ -> 3;
+            case DNS, WD, DQ -> 4;
             default -> 0;
         };
     }
@@ -414,16 +466,21 @@ public class LeaderboardService {
         } else {
             if (bottomOutcome) {
                 base = BigDecimal.ZERO;
-            } else if (!highPointTable.isEmpty()) {
+            } else if (highPointTable != null && !highPointTable.isEmpty()) {
                 if (rank <= highPointTable.size()) {
-                    base = BigDecimal.valueOf(highPointTable.get(rank - 1));
+                    Integer tableVal = highPointTable.get(rank - 1);
+                    long fallback = Math.max(0L, (long) highPointMax - (long) (rank - 1) * (long) highPointStep);
+                    base = BigDecimal.valueOf(tableVal != null ? Math.max(0, tableVal) : fallback);
                 } else {
-                    int last = highPointTable.get(highPointTable.size() - 1);
-                    int val = Math.max(0, last - (rank - highPointTable.size()) * highPointStep);
+                    Integer lastVal = highPointTable.get(highPointTable.size() - 1);
+                    long last = lastVal != null
+                            ? Math.max(0, lastVal)
+                            : Math.max(0L, (long) highPointMax - (long) (highPointTable.size() - 1) * (long) highPointStep);
+                    long val = Math.max(0L, last - (long) (rank - highPointTable.size()) * (long) highPointStep);
                     base = BigDecimal.valueOf(val);
                 }
             } else {
-                int val = Math.max(0, highPointMax - (rank - 1) * highPointStep);
+                long val = Math.max(0L, (long) highPointMax - (long) (rank - 1) * (long) highPointStep);
                 base = BigDecimal.valueOf(val);
             }
         }
@@ -435,7 +492,8 @@ public class LeaderboardService {
             ParticipantAccumulator b,
             ScoringSystem scoringSystem,
             TiebreakStrategy tiebreakStrategy,
-            int maxPossibleRank
+            int maxPossibleRank,
+            Integer maxVisibleEventNumber
     ) {
         // 1. Active > Withdrawn > Disqualified
         int statusCmp = Integer.compare(statusPriority(a.participant.getStatus()), statusPriority(b.participant.getStatus()));
@@ -444,8 +502,8 @@ public class LeaderboardService {
         }
 
         // 2. Non-cut participants always rank above cut participants; later cut beats earlier cut
-        Integer cutA = a.participant.getCutAfterEventNumber();
-        Integer cutB = b.participant.getCutAfterEventNumber();
+        Integer cutA = effectiveCutAfterEvent(a.participant, maxVisibleEventNumber);
+        Integer cutB = effectiveCutAfterEvent(b.participant, maxVisibleEventNumber);
         if (cutA == null && cutB != null) {
             return -1;
         }
@@ -467,10 +525,7 @@ public class LeaderboardService {
         // 4. Overall tiebreak rules
         return switch (tiebreakStrategy) {
             case COUNTBACK_ONLY -> compareCountback(a, b, maxPossibleRank);
-            case LAST_WORKOUT_ONLY -> {
-                int lastCmp = compareLastWorkoutRank(a, b);
-                yield lastCmp != 0 ? lastCmp : compareCountback(a, b, maxPossibleRank);
-            }
+            case LAST_WORKOUT_ONLY -> compareLastWorkoutRank(a, b);
             case COUNTBACK_THEN_LAST_WORKOUT -> {
                 int cbCmp = compareCountback(a, b, maxPossibleRank);
                 yield cbCmp != 0 ? cbCmp : compareLastWorkoutRank(a, b);
