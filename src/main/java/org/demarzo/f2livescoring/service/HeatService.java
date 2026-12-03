@@ -484,7 +484,7 @@ public class HeatService {
                 now
         );
 
-        Map<Long, Integer> liveRanks = computeLiveLaneRanks(heat.getLanes());
+        Map<Long, Integer> liveRanks = computeLiveLaneRanks(heat.getLanes(), heat.getWorkout().getBlocks());
 
         List<HeatLaneResponse> lanes = heat.getLanes().stream()
                 .sorted(Comparator.comparingInt(HeatLane::getLaneNumber))
@@ -532,15 +532,18 @@ public class HeatService {
         );
     }
 
-    private Map<Long, Integer> computeLiveLaneRanks(List<HeatLane> lanes) {
+    private Map<Long, Integer> computeLiveLaneRanks(List<HeatLane> lanes, List<WorkoutBlock> blocks) {
+        List<WorkoutBlock> safeBlocks = blocks != null ? blocks : List.of();
+        Comparator<HeatLane> comparator = (a, b) -> compareLiveLaneProgress(a, b, safeBlocks);
+
         List<HeatLane> occupied = lanes.stream()
                 .filter(l -> l.getParticipant() != null && l.getId() != null)
-                .sorted(this::compareLiveLaneProgress)
+                .sorted(comparator)
                 .toList();
 
         Map<Long, Integer> result = new HashMap<>();
         for (int i = 0; i < occupied.size(); i++) {
-            if (i > 0 && compareLiveLaneProgress(occupied.get(i - 1), occupied.get(i)) == 0) {
+            if (i > 0 && comparator.compare(occupied.get(i - 1), occupied.get(i)) == 0) {
                 result.put(occupied.get(i).getId(), result.get(occupied.get(i - 1).getId()));
             } else {
                 result.put(occupied.get(i).getId(), i + 1);
@@ -549,50 +552,135 @@ public class HeatService {
         return result;
     }
 
-    private int compareLiveLaneProgress(HeatLane a, HeatLane b) {
-        int tierA = liveStatusTier(a.getLiveStatus());
-        int tierB = liveStatusTier(b.getLiveStatus());
-        if (tierA != tierB) {
-            return Integer.compare(tierA, tierB);
+    private int compareLiveLaneProgress(HeatLane a, HeatLane b, List<WorkoutBlock> blocks) {
+        int outerA = outerStatusTier(a.getLiveStatus());
+        int outerB = outerStatusTier(b.getLiveStatus());
+        if (outerA != outerB) {
+            return Integer.compare(outerA, outerB);
         }
-        if (a.getLiveStatus() == LaneLiveStatus.FINISHED) {
-            BigDecimal tA = a.getFinishTimeSeconds() != null ? a.getFinishTimeSeconds() : BigDecimal.valueOf(Long.MAX_VALUE);
-            BigDecimal tB = b.getFinishTimeSeconds() != null ? b.getFinishTimeSeconds() : BigDecimal.valueOf(Long.MAX_VALUE);
-            return tA.compareTo(tB);
+        if (outerA == 1 || outerA == 3) {
+            return 0;
         }
-        // Higher block, higher weight (if lifting), higher reps, lower tiebreak
+
+        boolean multiBlock = blocks.size() > 1;
+        if (multiBlock) {
+            int blockCmp = Integer.compare(b.getCurrentBlockIndex(), a.getCurrentBlockIndex());
+            if (blockCmp != 0) {
+                return blockCmp;
+            }
+        }
+
+        ScoreType scoreType = resolveScoreType(blocks, multiBlock ? a.getCurrentBlockIndex() : 0);
+
+        if (scoreType == ScoreType.TIME) {
+            int finishTierA = a.getLiveStatus() == LaneLiveStatus.FINISHED ? 0 : 1;
+            int finishTierB = b.getLiveStatus() == LaneLiveStatus.FINISHED ? 0 : 1;
+            if (finishTierA != finishTierB) {
+                return Integer.compare(finishTierA, finishTierB);
+            }
+            if (finishTierA == 0) {
+                int timeCmp = compareNullableAsc(a.getFinishTimeSeconds(), b.getFinishTimeSeconds());
+                if (timeCmp != 0) {
+                    return timeCmp;
+                }
+                return compareNullableAsc(a.getLastTiebreakSeconds(), b.getLastTiebreakSeconds());
+            }
+            int blockCmp = Integer.compare(b.getCurrentBlockIndex(), a.getCurrentBlockIndex());
+            if (blockCmp != 0) {
+                return blockCmp;
+            }
+            int repCmp = Integer.compare(b.getCurrentReps(), a.getCurrentReps());
+            if (repCmp != 0) {
+                return repCmp;
+            }
+            int weightCmp = compareNullableDesc(a.getCurrentWeight(), b.getCurrentWeight());
+            if (weightCmp != 0) {
+                return weightCmp;
+            }
+            return compareNullableAsc(a.getLastTiebreakSeconds(), b.getLastTiebreakSeconds());
+        }
+
+        if (scoreType == ScoreType.WEIGHT) {
+            int weightCmp = compareNullableDesc(a.getCurrentWeight(), b.getCurrentWeight());
+            if (weightCmp != 0) {
+                return weightCmp;
+            }
+            int repCmp = Integer.compare(b.getCurrentReps(), a.getCurrentReps());
+            if (repCmp != 0) {
+                return repCmp;
+            }
+            return compareNullableAsc(a.getLastTiebreakSeconds(), b.getLastTiebreakSeconds());
+        }
+
+        // REPS / AMRAP / CALORIES / DISTANCE / WATTS / POINTS: higher reps wins regardless of FINISHED vs ACTIVE
         int blockCmp = Integer.compare(b.getCurrentBlockIndex(), a.getCurrentBlockIndex());
         if (blockCmp != 0) {
             return blockCmp;
-        }
-        if (a.getCurrentWeight() != null || b.getCurrentWeight() != null) {
-            BigDecimal wA = a.getCurrentWeight() != null ? a.getCurrentWeight() : BigDecimal.ZERO;
-            BigDecimal wB = b.getCurrentWeight() != null ? b.getCurrentWeight() : BigDecimal.ZERO;
-            int wCmp = wB.compareTo(wA);
-            if (wCmp != 0) {
-                return wCmp;
-            }
         }
         int repCmp = Integer.compare(b.getCurrentReps(), a.getCurrentReps());
         if (repCmp != 0) {
             return repCmp;
         }
-        if (a.getLastTiebreakSeconds() != null && b.getLastTiebreakSeconds() != null) {
-            return a.getLastTiebreakSeconds().compareTo(b.getLastTiebreakSeconds());
+        int weightCmp = compareNullableDesc(a.getCurrentWeight(), b.getCurrentWeight());
+        if (weightCmp != 0) {
+            return weightCmp;
         }
-        return 0;
+        return compareNullableAsc(a.getLastTiebreakSeconds(), b.getLastTiebreakSeconds());
     }
 
-    private int liveStatusTier(LaneLiveStatus status) {
+    private ScoreType resolveScoreType(List<WorkoutBlock> blocks, int blockIndex) {
+        if (blocks == null || blocks.isEmpty()) {
+            return ScoreType.TIME;
+        }
+        int idx = Math.max(0, Math.min(blockIndex, blocks.size() - 1));
+        WorkoutBlock block = blocks.get(idx);
+        if (block.getScoreType() != null) {
+            return block.getScoreType();
+        }
+        if (block.getWorkoutBlockType() == WorkoutBlockType.FOR_WEIGHT) {
+            return ScoreType.WEIGHT;
+        }
+        if (block.getWorkoutBlockType() == WorkoutBlockType.FOR_TIME) {
+            return ScoreType.TIME;
+        }
+        return ScoreType.REPS;
+    }
+
+    private int outerStatusTier(LaneLiveStatus status) {
         if (status == null) {
-            return 2;
+            return 1;
         }
         return switch (status) {
-            case FINISHED -> 0;
-            case ACTIVE, CAPPED -> 1;
-            case WAITING -> 2;
-            case DNF -> 3;
-            case DNS -> 4;
+            case FINISHED, ACTIVE, CAPPED -> 0;
+            case WAITING -> 1;
+            case DNF -> 2;
+            case DNS -> 3;
         };
+    }
+
+    private int compareNullableAsc(BigDecimal a, BigDecimal b) {
+        if (a == null && b == null) {
+            return 0;
+        }
+        if (a == null) {
+            return 1;
+        }
+        if (b == null) {
+            return -1;
+        }
+        return a.compareTo(b);
+    }
+
+    private int compareNullableDesc(BigDecimal a, BigDecimal b) {
+        if (a == null && b == null) {
+            return 0;
+        }
+        if (a == null) {
+            return 1;
+        }
+        if (b == null) {
+            return -1;
+        }
+        return b.compareTo(a);
     }
 }
