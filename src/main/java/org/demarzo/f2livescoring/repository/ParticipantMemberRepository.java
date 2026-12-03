@@ -7,4 +7,5 @@ import java.util.List;
 
 public interface ParticipantMemberRepository extends JpaRepository<ParticipantMember, Long> {
     List<ParticipantMember> findAllByAthleteId(Long athleteId);
+    boolean existsByAthleteIdAndParticipantDivisionId(Long athleteId, Long divisionId);
 }

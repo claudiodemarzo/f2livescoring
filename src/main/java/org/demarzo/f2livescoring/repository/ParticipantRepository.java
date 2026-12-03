@@ -19,6 +19,8 @@ public interface ParticipantRepository extends JpaRepository<Participant, Long> 
     List<Participant> findAllByDivisionIdAndStatusOrderByBibNumberAscDisplayNameAsc(Long divisionId, ParticipantStatus status);
     Optional<Participant> findByCheckInCodeIgnoreCase(String checkInCode);
     long countByDivisionIdAndStatusIn(Long divisionId, List<ParticipantStatus> statuses);
+    boolean existsByDivisionIdAndBibNumber(Long divisionId, Integer bibNumber);
+    boolean existsByDivisionIdAndBibNumberAndIdNot(Long divisionId, Integer bibNumber, Long id);
 
     @Query("select coalesce(max(p.bibNumber), 0) from Participant p where p.division.id = :divisionId")
     Integer findMaxBibNumberByDivisionId(@Param("divisionId") Long divisionId);

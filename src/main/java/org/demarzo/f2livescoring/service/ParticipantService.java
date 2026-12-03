@@ -8,16 +8,20 @@ import org.demarzo.f2livescoring.exception.ResourceNotFoundException;
 import org.demarzo.f2livescoring.model.*;
 import org.demarzo.f2livescoring.repository.DivisionRepository;
 import org.demarzo.f2livescoring.repository.HeatLaneRepository;
+import org.demarzo.f2livescoring.repository.ParticipantMemberRepository;
 import org.demarzo.f2livescoring.repository.ParticipantRepository;
 import org.demarzo.f2livescoring.security.AuthContext;
 import org.demarzo.f2livescoring.security.Role;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
+import java.math.BigDecimal;
 import java.security.SecureRandom;
 import java.time.Instant;
 import java.time.LocalDate;
+import java.time.LocalDateTime;
 import java.time.Period;
+import java.time.format.DateTimeParseException;
 import java.util.*;
 
 @Service
@@ -30,6 +34,7 @@ public class ParticipantService {
     );
 
     private final ParticipantRepository participantRepository;
+    private final ParticipantMemberRepository participantMemberRepository;
     private final DivisionRepository divisionRepository;
     private final AthleteService athleteService;
     private final EventConfigService eventConfigService;
@@ -60,7 +65,7 @@ public class ParticipantService {
     public ParticipantResponse findByCheckInCode(String code) {
         Participant p = participantRepository.findByCheckInCodeIgnoreCase(code.trim())
                 .orElseThrow(() -> new ResourceNotFoundException("Participant not found for check-in code: " + code));
-        return toResponse(p, true);
+        return toResponse(p, AuthContext.current().atLeast(Role.JUDGE));
     }
 
     @Transactional
@@ -68,11 +73,21 @@ public class ParticipantService {
         EventConfig config = eventConfigService.getOrCreateEntity();
         boolean isStaff = AuthContext.current().atLeast(Role.ADMIN);
 
-        if (!isStaff && !config.isRegistrationOpen()) {
-            throw new BadRequestException("Event registration is currently closed");
+        if (!isStaff) {
+            if (!config.isRegistrationOpen()) {
+                throw new BadRequestException("Event registration is currently closed");
+            }
+            LocalDateTime now = LocalDateTime.now();
+            if (config.getRegistrationStartDate() != null && now.isBefore(config.getRegistrationStartDate())) {
+                throw new BadRequestException("Event registration has not opened yet");
+            }
+            if (config.getRegistrationEndDate() != null && now.isAfter(config.getRegistrationEndDate())) {
+                throw new BadRequestException("Event registration window has closed");
+            }
         }
 
-        Division division = divisionRepository.findById(req.divisionId())
+        // Lock division row to serialize capacity checks, bib auto-assignment, and duplicate-athlete checks
+        Division division = divisionRepository.findByIdForUpdate(req.divisionId())
                 .orElseThrow(() -> new ResourceNotFoundException("Division not found: " + req.divisionId()));
         if (!division.isActive() && !isStaff) {
             throw new BadRequestException("Division is not active: " + division.getName());
@@ -86,6 +101,10 @@ public class ParticipantService {
 
         // Resolve athletes / team members
         List<MemberInput> memberInputs = req.members() != null ? req.members() : List.of();
+        if (!isStaff && memberInputs.isEmpty()) {
+            throw new BadRequestException("Registration for division '" + division.getName()
+                    + "' must include " + division.getTeamSize() + " member(s)");
+        }
         if (memberInputs.isEmpty() && (req.displayName() == null || req.displayName().isBlank())) {
             throw new BadRequestException("Either members or displayName must be provided");
         }
@@ -95,6 +114,7 @@ public class ParticipantService {
 
         List<Athlete> resolvedAthletes = new ArrayList<>();
         List<Boolean> captainFlags = new ArrayList<>();
+        Set<Long> seenAthleteIds = new HashSet<>();
         for (int i = 0; i < memberInputs.size(); i++) {
             MemberInput mi = memberInputs.get(i);
             Athlete athlete;
@@ -104,6 +124,12 @@ public class ParticipantService {
                 athlete = athleteService.createEntity(mi.newAthlete());
             } else {
                 throw new BadRequestException("Each member must specify either athleteId or newAthlete");
+            }
+            if (!seenAthleteIds.add(athlete.getId())) {
+                throw new BadRequestException("Duplicate athlete in the same registration: " + athlete.getId());
+            }
+            if (participantMemberRepository.existsByAthleteIdAndParticipantDivisionId(athlete.getId(), division.getId())) {
+                throw new ConflictException("Athlete " + athlete.getId() + " is already registered in division '" + division.getName() + "'");
             }
             resolvedAthletes.add(athlete);
             captainFlags.add(mi.captain() != null ? mi.captain() : (i == 0));
@@ -133,6 +159,8 @@ public class ParticipantService {
         if (bibNumber == null) {
             Integer maxBib = participantRepository.findMaxBibNumberByDivisionId(division.getId());
             bibNumber = (maxBib != null ? maxBib : 0) + 1;
+        } else if (participantRepository.existsByDivisionIdAndBibNumber(division.getId(), bibNumber)) {
+            throw new ConflictException("Bib number " + bibNumber + " is already assigned in division '" + division.getName() + "'");
         }
         participant.setBibNumber(bibNumber);
 
@@ -161,7 +189,7 @@ public class ParticipantService {
             participant.addMember(resolvedAthletes.get(i), captainFlags.get(i), i);
         }
 
-        Participant saved = participantRepository.save(participant);
+        Participant saved = participantRepository.saveAndFlush(participant);
         // Return confirmationPin on registration so the registering athlete/admin receives it
         return toResponse(saved, true);
     }
@@ -171,14 +199,24 @@ public class ParticipantService {
         Participant participant = getEntityWithMembers(id);
 
         if (req.divisionId() != null && !req.divisionId().equals(participant.getDivision().getId())) {
-            Division newDivision = divisionRepository.findById(req.divisionId())
+            Division newDivision = divisionRepository.findByIdForUpdate(req.divisionId())
                     .orElseThrow(() -> new ResourceNotFoundException("Division not found: " + req.divisionId()));
+            for (ParticipantMember m : participant.getMembers()) {
+                if (participantMemberRepository.existsByAthleteIdAndParticipantDivisionId(m.getAthlete().getId(), newDivision.getId())) {
+                    throw new ConflictException("Athlete " + m.getAthlete().getId() + " is already registered in division '" + newDivision.getName() + "'");
+                }
+            }
             participant.setDivision(newDivision);
         }
         if (req.displayName() != null && !req.displayName().isBlank()) {
             participant.setDisplayName(req.displayName().trim());
         }
         if (req.bibNumber() != null) {
+            if (participantRepository.existsByDivisionIdAndBibNumberAndIdNot(
+                    participant.getDivision().getId(), req.bibNumber(), participant.getId())) {
+                throw new ConflictException("Bib number " + req.bibNumber() + " is already assigned in division '"
+                        + participant.getDivision().getName() + "'");
+            }
             participant.setBibNumber(req.bibNumber());
         }
         if (req.boxClub() != null) {
@@ -197,6 +235,7 @@ public class ParticipantService {
             }
         }
         if (req.customFields() != null) {
+            validateCustomFields(req.customFields());
             participant.setCustomFieldsJson(jsonHelper.toJson(req.customFields()));
         }
         if (req.cutAfterEventNumber() != null) {
@@ -218,7 +257,7 @@ public class ParticipantService {
             throw new BadRequestException("Either checkInCode or participantId must be provided");
         }
 
-        if (participant.getStatus() == ParticipantStatus.DISQUALIFIED || participant.getStatus() == ParticipantStatus.WITHDRAWN) {
+        if (participant.getStatus() != ParticipantStatus.APPROVED) {
             throw new ConflictException("Cannot check in participant with status " + participant.getStatus());
         }
         participant.setCheckedIn(true);
@@ -239,29 +278,41 @@ public class ParticipantService {
     @Transactional(readOnly = true)
     public ParticipantScheduleResponse getPersonalSchedule(Long participantId) {
         Participant participant = getEntityWithMembers(participantId);
-        List<HeatLane> lanes = heatLaneRepository.findAllByParticipantIdOrderByHeatScheduledStartTimeAsc(participantId);
-        List<ScheduledHeatItem> items = lanes.stream().map(lane -> {
-            Heat heat = lane.getHeat();
-            Workout workout = heat.getWorkout();
-            Arena arena = heat.getArena();
-            return new ScheduledHeatItem(
-                    heat.getId(),
-                    heat.getHeatNumber(),
-                    heat.getName(),
-                    workout.getId(),
-                    workout.getEventNumber(),
-                    workout.getName(),
-                    arena.getId(),
-                    arena.getName(),
-                    lane.getLaneNumber(),
-                    lane.getJudge() != null ? lane.getJudge().getFullName() : null,
-                    heat.getScheduledStartTime(),
-                    heat.getDurationMinutes(),
-                    heat.getStatus()
-            );
-        }).toList();
-
         boolean staff = AuthContext.current().atLeast(Role.JUDGE);
+        Instant now = Instant.now();
+
+        List<HeatLane> lanes = heatLaneRepository.findAllByParticipantIdOrderByHeatScheduledStartTimeAsc(participantId);
+        List<ScheduledHeatItem> items = lanes.stream()
+                .filter(lane -> {
+                    if (staff) {
+                        return true;
+                    }
+                    Workout workout = lane.getHeat().getWorkout();
+                    return workout.getStatus() == WorkoutStatus.PUBLISHED
+                            && (workout.getReleaseAt() == null || !workout.getReleaseAt().isAfter(now));
+                })
+                .map(lane -> {
+                    Heat heat = lane.getHeat();
+                    Workout workout = heat.getWorkout();
+                    Arena arena = heat.getArena();
+                    return new ScheduledHeatItem(
+                            heat.getId(),
+                            heat.getHeatNumber(),
+                            heat.getName(),
+                            workout.getId(),
+                            workout.getEventNumber(),
+                            workout.getName(),
+                            arena.getId(),
+                            arena.getName(),
+                            lane.getLaneNumber(),
+                            lane.getJudge() != null ? lane.getJudge().getFullName() : null,
+                            heat.getScheduledStartTime(),
+                            heat.getDurationMinutes(),
+                            heat.getStatus()
+                    );
+                })
+                .toList();
+
         Integer rank = leaderboardService.findParticipantRank(participant.getDivision().getId(), participantId, staff);
 
         return new ParticipantScheduleResponse(
@@ -298,13 +349,61 @@ public class ParticipantService {
         Map<String, Object> values = submitted != null ? submitted : Collections.emptyMap();
         for (CustomRegistrationField field : activeFields) {
             Object val = values.get(field.getFieldKey());
-            if (field.isRequired() && (val == null || val.toString().isBlank())) {
+            boolean empty = val == null || val.toString().isBlank();
+            if (field.isRequired() && empty) {
                 throw new BadRequestException("Missing required registration field: " + field.getLabel() + " (" + field.getFieldKey() + ")");
             }
-            if (val != null && field.getFieldType() == CustomFieldType.SELECT) {
-                List<String> options = jsonHelper.toStringList(field.getOptionsJson());
-                if (!options.isEmpty() && !options.contains(val.toString())) {
-                    throw new BadRequestException("Invalid value for field '" + field.getFieldKey() + "'. Allowed: " + options);
+            if (empty) {
+                continue;
+            }
+            switch (field.getFieldType()) {
+                case SELECT -> {
+                    List<String> options = jsonHelper.toStringList(field.getOptionsJson());
+                    if (!options.isEmpty() && !options.contains(val.toString())) {
+                        throw new BadRequestException("Invalid value for field '" + field.getFieldKey() + "'. Allowed: " + options);
+                    }
+                }
+                case NUMBER -> {
+                    if (val instanceof Number n) {
+                        double d = n.doubleValue();
+                        if (Double.isNaN(d) || Double.isInfinite(d)) {
+                            throw new BadRequestException("Field '" + field.getFieldKey() + "' must be a finite number");
+                        }
+                    } else if (val instanceof String s) {
+                        try {
+                            new BigDecimal(s.trim());
+                        } catch (NumberFormatException ex) {
+                            throw new BadRequestException("Field '" + field.getFieldKey() + "' must be a valid number");
+                        }
+                    } else {
+                        throw new BadRequestException("Field '" + field.getFieldKey() + "' must be a valid number");
+                    }
+                }
+                case DATE -> {
+                    if (val instanceof String s) {
+                        try {
+                            LocalDate.parse(s.trim());
+                        } catch (DateTimeParseException ex) {
+                            throw new BadRequestException("Field '" + field.getFieldKey() + "' must be a valid ISO date (YYYY-MM-DD)");
+                        }
+                    } else {
+                        throw new BadRequestException("Field '" + field.getFieldKey() + "' must be a valid ISO date (YYYY-MM-DD)");
+                    }
+                }
+                case BOOLEAN -> {
+                    if (!(val instanceof Boolean)) {
+                        if (val instanceof String s) {
+                            String trimmed = s.trim();
+                            if (!trimmed.equalsIgnoreCase("true") && !trimmed.equalsIgnoreCase("false")) {
+                                throw new BadRequestException("Field '" + field.getFieldKey() + "' must be a boolean (true/false)");
+                            }
+                        } else {
+                            throw new BadRequestException("Field '" + field.getFieldKey() + "' must be a boolean (true/false)");
+                        }
+                    }
+                }
+                case TEXT -> {
+                    // Any non-empty text value is accepted
                 }
             }
         }
@@ -313,20 +412,20 @@ public class ParticipantService {
     private void validateDivisionEligibility(Division division, List<Athlete> athletes) {
         GenderRule rule = division.getGenderRule();
         if (rule == GenderRule.MALE) {
-            boolean invalid = athletes.stream().anyMatch(a -> a.getGender() != null && a.getGender() != Gender.MALE);
+            boolean invalid = athletes.stream().anyMatch(a -> a.getGender() != Gender.MALE);
             if (invalid) {
                 throw new BadRequestException("Division '" + division.getName() + "' is restricted to MALE athletes");
             }
         } else if (rule == GenderRule.FEMALE) {
-            boolean invalid = athletes.stream().anyMatch(a -> a.getGender() != null && a.getGender() != Gender.FEMALE);
+            boolean invalid = athletes.stream().anyMatch(a -> a.getGender() != Gender.FEMALE);
             if (invalid) {
                 throw new BadRequestException("Division '" + division.getName() + "' is restricted to FEMALE athletes");
             }
         } else if (rule == GenderRule.MIXED && athletes.size() >= 2) {
+            boolean anyNull = athletes.stream().anyMatch(a -> a.getGender() == null);
             boolean hasMale = athletes.stream().anyMatch(a -> a.getGender() == Gender.MALE);
             boolean hasFemale = athletes.stream().anyMatch(a -> a.getGender() == Gender.FEMALE);
-            boolean allSpecified = athletes.stream().allMatch(a -> a.getGender() != null);
-            if (allSpecified && !(hasMale && hasFemale)) {
+            if (anyNull || !(hasMale && hasFemale)) {
                 throw new BadRequestException("Division '" + division.getName() + "' requires MIXED gender team composition");
             }
         }
@@ -334,14 +433,15 @@ public class ParticipantService {
         if (division.getMinAge() != null || division.getMaxAge() != null) {
             LocalDate today = LocalDate.now();
             for (Athlete a : athletes) {
-                if (a.getDateOfBirth() != null) {
-                    int age = Period.between(a.getDateOfBirth(), today).getYears();
-                    if (division.getMinAge() != null && age < division.getMinAge()) {
-                        throw new BadRequestException("Athlete " + a.getFullName() + " does not meet minimum age " + division.getMinAge());
-                    }
-                    if (division.getMaxAge() != null && age > division.getMaxAge()) {
-                        throw new BadRequestException("Athlete " + a.getFullName() + " exceeds maximum age " + division.getMaxAge());
-                    }
+                if (a.getDateOfBirth() == null) {
+                    throw new BadRequestException("Athlete " + a.getFullName() + " must provide dateOfBirth for age-restricted division '" + division.getName() + "'");
+                }
+                int age = Period.between(a.getDateOfBirth(), today).getYears();
+                if (division.getMinAge() != null && age < division.getMinAge()) {
+                    throw new BadRequestException("Athlete " + a.getFullName() + " does not meet minimum age " + division.getMinAge());
+                }
+                if (division.getMaxAge() != null && age > division.getMaxAge()) {
+                    throw new BadRequestException("Athlete " + a.getFullName() + " exceeds maximum age " + division.getMaxAge());
                 }
             }
         }
