@@ -1,5 +1,7 @@
 package org.demarzo.f2livescoring.dto;
 
+import jakarta.validation.constraints.DecimalMin;
+import jakarta.validation.constraints.Digits;
 import jakarta.validation.constraints.Min;
 import jakarta.validation.constraints.NotNull;
 import org.demarzo.f2livescoring.model.ScoreOutcome;
@@ -21,12 +23,12 @@ public final class ScoreDtos {
             Long judgeId,
             String judgeCode,
             ScoreOutcome outcome,
-            BigDecimal timeSeconds,
+            @DecimalMin("0") @Digits(integer = 7, fraction = 3) BigDecimal timeSeconds,
             @Min(0) Integer reps,
-            BigDecimal numericValue,
-            BigDecimal tiebreakSeconds,
+            @DecimalMin("0") @Digits(integer = 9, fraction = 3) BigDecimal numericValue,
+            @DecimalMin("0") @Digits(integer = 7, fraction = 3) BigDecimal tiebreakSeconds,
             @Min(0) Integer penaltyReps,
-            BigDecimal penaltySeconds,
+            @DecimalMin("0") @Digits(integer = 7, fraction = 3) BigDecimal penaltySeconds,
             @Min(0) Integer noRepCount,
             Boolean athleteConfirmed,
             String athletePin,

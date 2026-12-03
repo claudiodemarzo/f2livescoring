@@ -14,11 +14,14 @@ import org.demarzo.f2livescoring.repository.DivisionRepository;
 import org.demarzo.f2livescoring.repository.HeatRepository;
 import org.demarzo.f2livescoring.repository.ParticipantRepository;
 import org.demarzo.f2livescoring.repository.ScoreRepository;
+import org.demarzo.f2livescoring.security.AuthContext;
+import org.demarzo.f2livescoring.security.Role;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.io.BufferedReader;
 import java.io.StringReader;
+import java.time.Instant;
 import java.time.LocalDate;
 import java.util.*;
 
@@ -30,6 +33,7 @@ public class CsvService {
     private final ParticipantRepository participantRepository;
     private final ParticipantService participantService;
     private final LeaderboardService leaderboardService;
+    private final EventConfigService eventConfigService;
     private final ScoreRepository scoreRepository;
     private final HeatRepository heatRepository;
 
@@ -236,7 +240,14 @@ public class CsvService {
 
     @Transactional(readOnly = true)
     public String exportWorkoutScoresCsv(Long workoutId) {
-        List<Score> scores = scoreRepository.findAllByWorkoutId(workoutId);
+        boolean isStaff = AuthContext.current().atLeast(Role.JUDGE);
+        EventConfig config = isStaff ? null : eventConfigService.getOrCreateEntity();
+        Instant now = isStaff ? null : Instant.now();
+
+        List<Score> scores = scoreRepository.findAllByWorkoutId(workoutId).stream()
+                .filter(s -> isStaff || (leaderboardService.isWorkoutPubliclyVisible(s.getWorkout(), config, now)
+                        && leaderboardService.isScorePubliclyVisible(s)))
+                .toList();
         StringBuilder sb = new StringBuilder();
         sb.append("score_id,event_number,workout,score_label,bib_number,participant,outcome,status,formatted_score,time_seconds,reps,numeric_value,tiebreak_seconds,judge,athlete_confirmed\n");
         for (Score s : scores) {

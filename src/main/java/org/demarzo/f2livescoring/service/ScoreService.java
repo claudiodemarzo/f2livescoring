@@ -54,15 +54,33 @@ public class ScoreService {
         } else {
             list = scoreRepository.findAll();
         }
+        boolean isStaff = AuthContext.current().atLeast(Role.JUDGE);
+        EventConfig config = isStaff ? null : eventConfigService.getOrCreateEntity();
+        Instant now = isStaff ? null : Instant.now();
+
         return list.stream()
+                .filter(s -> workoutId == null || s.getWorkout().getId().equals(workoutId))
+                .filter(s -> workoutBlockId == null || s.getWorkoutBlock().getId().equals(workoutBlockId))
+                .filter(s -> participantId == null || s.getParticipant().getId().equals(participantId))
+                .filter(s -> divisionId == null || s.getWorkout().getDivision().getId().equals(divisionId))
                 .filter(s -> status == null || s.getStatus() == status)
+                .filter(s -> isStaff || (leaderboardService.isWorkoutPubliclyVisible(s.getWorkout(), config, now)
+                        && leaderboardService.isScorePubliclyVisible(s)))
                 .map(this::toResponse)
                 .toList();
     }
 
     @Transactional(readOnly = true)
     public ScoreResponse findById(Long id) {
-        return toResponse(getEntity(id));
+        Score score = getEntity(id);
+        if (!AuthContext.current().atLeast(Role.JUDGE)) {
+            EventConfig config = eventConfigService.getOrCreateEntity();
+            if (!leaderboardService.isWorkoutPubliclyVisible(score.getWorkout(), config, Instant.now())
+                    || !leaderboardService.isScorePubliclyVisible(score)) {
+                throw new ResourceNotFoundException("Score not found: " + id);
+            }
+        }
+        return toResponse(score);
     }
 
     @Transactional
@@ -79,6 +97,12 @@ public class ScoreService {
         if (!participant.getDivision().getId().equals(workout.getDivision().getId())) {
             throw new BadRequestException("Participant division does not match workout division");
         }
+        if (participant.getCutAfterEventNumber() != null
+                && participant.getCutAfterEventNumber() < workout.getEventNumber()) {
+            throw new ConflictException("Participant was cut after event "
+                    + participant.getCutAfterEventNumber()
+                    + " and cannot submit scores for event " + workout.getEventNumber());
+        }
 
         AuthPrincipal principal = AuthContext.current();
         EventConfig config = eventConfigService.getOrCreateEntity();
@@ -92,6 +116,9 @@ public class ScoreService {
         if (!isNew && score.getStatus() == ScoreStatus.LOCKED && !principal.atLeast(Role.ADMIN)) {
             throw new ConflictException("Score is locked and can only be modified by an ADMIN");
         }
+        if (!isNew && score.getStatus() == ScoreStatus.UNDER_APPEAL) {
+            throw new ConflictException("Score is currently under appeal and cannot be overwritten until the appeal is resolved");
+        }
 
         if (isNew) {
             score = new Score();
@@ -104,6 +131,12 @@ public class ScoreService {
         if (req.heatLaneId() != null) {
             HeatLane lane = heatLaneRepository.findById(req.heatLaneId())
                     .orElseThrow(() -> new ResourceNotFoundException("HeatLane not found: " + req.heatLaneId()));
+            if (!lane.getHeat().getWorkout().getId().equals(workout.getId())) {
+                throw new BadRequestException("HeatLane " + lane.getId() + " does not belong to workout " + workout.getId());
+            }
+            if (lane.getParticipant() == null || !lane.getParticipant().getId().equals(participant.getId())) {
+                throw new BadRequestException("HeatLane " + lane.getId() + " is not assigned to participant " + participant.getId());
+            }
             score.setHeatLane(lane);
         }
 
@@ -124,14 +157,23 @@ public class ScoreService {
         score.setNotes(req.notes());
         score.setUpdatedAt(Instant.now());
 
-        // Handle athlete confirmation during submission
-        if (Boolean.TRUE.equals(req.athleteConfirmed()) || (req.athletePin() != null && !req.athletePin().isBlank())) {
-            if (req.athletePin() != null && !req.athletePin().isBlank()
-                    && !req.athletePin().trim().equals(participant.getConfirmationPin())) {
+        // Handle athlete confirmation during submission (re-evaluated on every edit so prior confirmation cannot go stale)
+        boolean hasPin = req.athletePin() != null && !req.athletePin().isBlank();
+        if (hasPin) {
+            if (!req.athletePin().trim().equals(participant.getConfirmationPin())) {
                 throw new ForbiddenException("Invalid athlete confirmation PIN");
             }
             score.setAthleteConfirmed(true);
             score.setAthleteConfirmedAt(Instant.now());
+        } else if (Boolean.TRUE.equals(req.athleteConfirmed())) {
+            if (!principal.atLeast(Role.HEAD_JUDGE)) {
+                throw new ForbiddenException("Athlete confirmation requires valid athlete PIN or HEAD_JUDGE override");
+            }
+            score.setAthleteConfirmed(true);
+            score.setAthleteConfirmedAt(Instant.now());
+        } else {
+            score.setAthleteConfirmed(false);
+            score.setAthleteConfirmedAt(null);
         }
 
         // Determine score lifecycle status
@@ -146,8 +188,12 @@ public class ScoreService {
                 score.setValidatedAt(Instant.now());
             } else if (score.isAthleteConfirmed()) {
                 score.setStatus(ScoreStatus.ATHLETE_CONFIRMED);
+                score.setValidatedBy(null);
+                score.setValidatedAt(null);
             } else {
                 score.setStatus(ScoreStatus.SUBMITTED);
+                score.setValidatedBy(null);
+                score.setValidatedAt(null);
             }
         }
 
@@ -172,6 +218,9 @@ public class ScoreService {
         if (score.getStatus() == ScoreStatus.LOCKED) {
             throw new ConflictException("Score is already locked");
         }
+        if (score.getStatus() == ScoreStatus.UNDER_APPEAL) {
+            throw new ConflictException("Score is currently under appeal");
+        }
         AuthPrincipal principal = AuthContext.current();
         boolean staffOverride = Boolean.TRUE.equals(req.staffOverride()) && principal.atLeast(Role.HEAD_JUDGE);
 
@@ -180,6 +229,9 @@ public class ScoreService {
             if (pin == null || !pin.trim().equals(score.getParticipant().getConfirmationPin())) {
                 throw new ForbiddenException("Invalid athlete confirmation PIN");
             }
+        }
+        if (score.isAthleteConfirmed()) {
+            throw new ConflictException("Score is already confirmed by athlete");
         }
 
         String previousSnapshot = snapshotJson(score);
@@ -219,6 +271,9 @@ public class ScoreService {
         if (score.getStatus() == ScoreStatus.LOCKED) {
             throw new ConflictException("Score is locked");
         }
+        if (score.getStatus() == ScoreStatus.UNDER_APPEAL) {
+            throw new ConflictException("Cannot validate a score while an appeal is open");
+        }
         AuthPrincipal principal = AuthContext.current();
         String previousSnapshot = snapshotJson(score);
 
@@ -238,6 +293,9 @@ public class ScoreService {
     @Transactional
     public ScoreResponse lockScore(Long scoreId, ScoreStatusActionRequest req) {
         Score score = getEntityForUpdate(scoreId);
+        if (score.getStatus() == ScoreStatus.UNDER_APPEAL) {
+            throw new ConflictException("Cannot lock a score while an appeal is open");
+        }
         AuthPrincipal principal = AuthContext.current();
         String previousSnapshot = snapshotJson(score);
 

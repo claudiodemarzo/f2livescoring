@@ -41,6 +41,9 @@ public final class ScoreFormatter {
         }
 
         BigDecimal val = score.getNumericValue();
+        if (val == null && score.getEffectiveReps() != null) {
+            val = BigDecimal.valueOf(score.getEffectiveReps());
+        }
         String num = val != null ? val.stripTrailingZeros().toPlainString() : "0";
         return switch (scoreType) {
             case WEIGHT -> num + " kg";
@@ -56,11 +59,11 @@ public final class ScoreFormatter {
         if (seconds == null) {
             return "-";
         }
-        BigDecimal clamped = seconds.max(BigDecimal.ZERO);
-        long wholeSeconds = clamped.longValue();
+        BigDecimal rounded = seconds.max(BigDecimal.ZERO).setScale(2, RoundingMode.HALF_UP);
+        long wholeSeconds = rounded.longValue();
         long mins = wholeSeconds / 60;
         long secs = wholeSeconds % 60;
-        BigDecimal frac = clamped.remainder(BigDecimal.ONE).setScale(2, RoundingMode.HALF_UP);
+        BigDecimal frac = rounded.remainder(BigDecimal.ONE);
         if (frac.compareTo(BigDecimal.ZERO) > 0) {
             String fracStr = frac.stripTrailingZeros().toPlainString().substring(1); // ".5" or ".25"
             return String.format("%02d:%02d%s", mins, secs, fracStr);
