@@ -49,7 +49,7 @@ public class DivisionService {
 
         Division division = new Division();
         applyRequest(division, req);
-        return toResponse(divisionRepository.save(division));
+        return toResponse(divisionRepository.saveAndFlush(division));
     }
 
     @Transactional
@@ -64,7 +64,7 @@ public class DivisionService {
         validateAgeBounds(req.minAge(), req.maxAge());
 
         applyRequest(division, req);
-        return toResponse(divisionRepository.save(division));
+        return toResponse(divisionRepository.saveAndFlush(division));
     }
 
     @Transactional

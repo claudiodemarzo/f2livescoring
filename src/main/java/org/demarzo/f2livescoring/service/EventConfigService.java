@@ -129,7 +129,7 @@ public class EventConfigService {
         }
         CustomRegistrationField field = new CustomRegistrationField();
         applyField(field, req);
-        return toFieldResponse(customFieldRepository.save(field));
+        return toFieldResponse(customFieldRepository.saveAndFlush(field));
     }
 
     @Transactional
@@ -143,7 +143,7 @@ public class EventConfigService {
                     throw new ConflictException("Custom field key already exists: " + key);
                 });
         applyField(field, req);
-        return toFieldResponse(customFieldRepository.save(field));
+        return toFieldResponse(customFieldRepository.saveAndFlush(field));
     }
 
     @Transactional

@@ -1,15 +1,21 @@
 package org.demarzo.f2livescoring.model;
 
 import jakarta.persistence.*;
+import lombok.AccessLevel;
 import lombok.Getter;
 import lombok.NoArgsConstructor;
 import lombok.Setter;
+
+import java.util.Locale;
 
 @Getter
 @Setter
 @NoArgsConstructor
 @Entity
-@Table(name = "division", uniqueConstraints = @UniqueConstraint(columnNames = "name"))
+@Table(name = "division", uniqueConstraints = {
+        @UniqueConstraint(columnNames = "name"),
+        @UniqueConstraint(name = "uq_division_normalized_name", columnNames = "normalized_name")
+})
 public class Division {
 
     @Id
@@ -18,6 +24,10 @@ public class Division {
 
     @Column(nullable = false, length = 150)
     private String name;
+
+    @Setter(AccessLevel.NONE)
+    @Column(name = "normalized_name", nullable = false, length = 150)
+    private String normalizedName;
 
     @Column(columnDefinition = "TEXT")
     private String description;
@@ -49,6 +59,17 @@ public class Division {
     private boolean active = true;
 
     public Division(String name) {
+        setName(name);
+    }
+
+    public void setName(String name) {
         this.name = name;
+        this.normalizedName = name != null ? name.trim().toLowerCase(Locale.ROOT) : null;
+    }
+
+    @PrePersist
+    @PreUpdate
+    private void syncNormalizedName() {
+        this.normalizedName = this.name != null ? this.name.trim().toLowerCase(Locale.ROOT) : null;
     }
 }

@@ -51,7 +51,7 @@ public class MovementService {
         }
         Movement movement = new Movement();
         applyRequest(movement, req);
-        return toResponse(movementRepository.save(movement));
+        return toResponse(movementRepository.saveAndFlush(movement));
     }
 
     @Transactional
@@ -64,7 +64,7 @@ public class MovementService {
                     throw new ConflictException("Movement already exists: " + name);
                 });
         applyRequest(movement, req);
-        return toResponse(movementRepository.save(movement));
+        return toResponse(movementRepository.saveAndFlush(movement));
     }
 
     @Transactional
