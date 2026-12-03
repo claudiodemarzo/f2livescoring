@@ -1,5 +1,7 @@
 package org.demarzo.f2livescoring.service;
 
+import jakarta.persistence.EntityManager;
+import jakarta.persistence.LockModeType;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.demarzo.f2livescoring.dto.HeatDtos.*;
@@ -42,6 +44,14 @@ public class HeatService {
     private final LeaderboardService leaderboardService;
     private final SimpMessagingTemplate messagingTemplate;
     private final TransactionTemplate transactionTemplate;
+    private final EntityManager entityManager;
+
+    // Lock hierarchy (strict DAG, never acquire a lower-level lock while holding a higher-level lock):
+    // Level 0: heatGenerationLock (cross-arena judge & workout heat generation serialization)
+    // Level 1: workoutLocks[stripe(workoutId)]
+    // Level 2: heatLocks[stripe(heatId)] (sorted ascending stripe index when acquiring two heats)
+    private final ReentrantLock heatGenerationLock = new ReentrantLock();
+    private final ReentrantLock[] workoutLocks = createLockStripes();
     private final ReentrantLock[] heatLocks = createLockStripes();
 
     private static ReentrantLock[] createLockStripes() {
@@ -52,8 +62,16 @@ public class HeatService {
         return locks;
     }
 
+    private ReentrantLock lockForWorkout(Long workoutId) {
+        return workoutLocks[stripeIndex(workoutId)];
+    }
+
     private ReentrantLock lockForHeat(Long heatId) {
-        return heatLocks[Math.floorMod(heatId != null ? heatId : 0L, LOCK_STRIPES)];
+        return heatLocks[stripeIndex(heatId)];
+    }
+
+    private int stripeIndex(Long id) {
+        return Math.floorMod(id != null ? id : 0L, LOCK_STRIPES);
     }
 
     @Transactional(readOnly = true)
@@ -169,10 +187,20 @@ public class HeatService {
      * One-click automatic Heat generator supporting multi-arena lanes,
      * leaderboard-based seeding, center-lane placement, and optional judge auto-pairing.
      */
-    @Transactional
     public List<HeatResponse> generateHeats(GenerateHeatsRequest req) {
-        Workout workout = workoutRepository.findById(req.workoutId())
-                .orElseThrow(() -> new ResourceNotFoundException("Workout not found: " + req.workoutId()));
+        heatGenerationLock.lock();
+        try {
+            return transactionTemplate.execute(status -> doGenerateHeats(req));
+        } finally {
+            heatGenerationLock.unlock();
+        }
+    }
+
+    private List<HeatResponse> doGenerateHeats(GenerateHeatsRequest req) {
+        Workout workout = entityManager.find(Workout.class, req.workoutId(), LockModeType.PESSIMISTIC_WRITE);
+        if (workout == null) {
+            throw new ResourceNotFoundException("Workout not found: " + req.workoutId());
+        }
         Arena arena = arenaRepository.findById(req.arenaId())
                 .orElseThrow(() -> new ResourceNotFoundException("Arena not found: " + req.arenaId()));
 
@@ -356,9 +384,34 @@ public class HeatService {
         return heatRepository.saveAll(eligibleTargets).stream().map(this::toResponse).toList();
     }
 
-    @Transactional
     public HeatResponse assignLane(Long heatId, int laneNumber, AssignLaneRequest req) {
-        Heat heat = getDetailedEntity(heatId);
+        Long workoutId = heatRepository.findWorkoutIdById(heatId)
+                .orElseThrow(() -> new ResourceNotFoundException("Heat not found: " + heatId));
+        ReentrantLock workoutLock = lockForWorkout(workoutId);
+        ReentrantLock heatLock = lockForHeat(heatId);
+        workoutLock.lock();
+        try {
+            heatLock.lock();
+            try {
+                HeatResponse response = transactionTemplate.execute(status -> doAssignLane(heatId, laneNumber, req));
+                if (response != null) {
+                    broadcastHeatUpdate(response);
+                }
+                return response;
+            } finally {
+                heatLock.unlock();
+            }
+        } finally {
+            workoutLock.unlock();
+        }
+    }
+
+    private HeatResponse doAssignLane(Long heatId, int laneNumber, AssignLaneRequest req) {
+        Long workoutId = heatRepository.findWorkoutIdById(heatId)
+                .orElseThrow(() -> new ResourceNotFoundException("Heat not found: " + heatId));
+        entityManager.find(Workout.class, workoutId, LockModeType.PESSIMISTIC_WRITE);
+        Heat heat = heatRepository.findByIdForUpdate(heatId)
+                .orElseThrow(() -> new ResourceNotFoundException("Heat not found: " + heatId));
 
         if (heat.getStatus() != HeatStatus.SCHEDULED && heat.getStatus() != HeatStatus.WARMUP) {
             throw new ConflictException("Cannot modify lane assignments for heat in status " + heat.getStatus());
@@ -415,14 +468,49 @@ public class HeatService {
         lane.setParticipant(participant);
         lane.setJudge(judge);
 
-        Heat saved = heatRepository.saveAndFlush(heat);
-        HeatResponse response = toResponse(saved);
-        broadcastHeatUpdate(response);
-        return response;
+        heatRepository.saveAndFlush(heat);
+        return toResponse(getDetailedEntity(heatId));
     }
 
-    @Transactional
     public List<HeatResponse> swapLanes(SwapLanesRequest req) {
+        int s1 = stripeIndex(req.sourceHeatId());
+        int s2 = stripeIndex(req.targetHeatId());
+        ReentrantLock firstLock = heatLocks[Math.min(s1, s2)];
+        ReentrantLock secondLock = (s1 != s2) ? heatLocks[Math.max(s1, s2)] : null;
+
+        firstLock.lock();
+        try {
+            if (secondLock != null) {
+                secondLock.lock();
+            }
+            try {
+                List<HeatResponse> responses = transactionTemplate.execute(status -> doSwapLanes(req));
+                if (responses != null) {
+                    for (HeatResponse resp : responses) {
+                        broadcastHeatUpdate(resp);
+                    }
+                }
+                return responses;
+            } finally {
+                if (secondLock != null) {
+                    secondLock.unlock();
+                }
+            }
+        } finally {
+            firstLock.unlock();
+        }
+    }
+
+    private List<HeatResponse> doSwapLanes(SwapLanesRequest req) {
+        Long firstHeatId = Math.min(req.sourceHeatId(), req.targetHeatId());
+        Long secondHeatId = Math.max(req.sourceHeatId(), req.targetHeatId());
+        heatRepository.findByIdForUpdate(firstHeatId)
+                .orElseThrow(() -> new ResourceNotFoundException("Heat not found: " + firstHeatId));
+        if (!firstHeatId.equals(secondHeatId)) {
+            heatRepository.findByIdForUpdate(secondHeatId)
+                    .orElseThrow(() -> new ResourceNotFoundException("Heat not found: " + secondHeatId));
+        }
+
         HeatLane source = heatLaneRepository.findByHeatIdAndLaneNumber(req.sourceHeatId(), req.sourceLaneNumber())
                 .orElseThrow(() -> new ResourceNotFoundException("Source lane not found: heat=" + req.sourceHeatId() + ", lane=" + req.sourceLaneNumber()));
         HeatLane target = heatLaneRepository.findByHeatIdAndLaneNumber(req.targetHeatId(), req.targetLaneNumber())
@@ -443,20 +531,27 @@ public class HeatService {
             throw new ConflictException("Cannot swap lanes while target heat is in status " + targetHeat.getStatus());
         }
 
-        Participant tempParticipant = source.getParticipant();
-        source.setParticipant(target.getParticipant());
-        target.setParticipant(tempParticipant);
-
-        heatLaneRepository.saveAndFlush(source);
+        Participant srcParticipant = source.getParticipant();
+        Participant tgtParticipant = target.getParticipant();
+        if (req.sourceHeatId().equals(req.targetHeatId())
+                && req.sourceLaneNumber().equals(req.targetLaneNumber())) {
+            return List.of(toResponse(getDetailedEntity(req.sourceHeatId())));
+        }
+        if (req.sourceHeatId().equals(req.targetHeatId()) && srcParticipant != null) {
+            // Temporarily vacate source to avoid transient UNIQUE (heat_id, participant_id) violation
+            source.setParticipant(null);
+            heatLaneRepository.saveAndFlush(source);
+        }
+        target.setParticipant(srcParticipant);
         heatLaneRepository.saveAndFlush(target);
+        source.setParticipant(tgtParticipant);
+        heatLaneRepository.saveAndFlush(source);
 
         HeatResponse srcResp = toResponse(getDetailedEntity(req.sourceHeatId()));
-        broadcastHeatUpdate(srcResp);
         if (req.sourceHeatId().equals(req.targetHeatId())) {
             return List.of(srcResp);
         }
         HeatResponse tgtResp = toResponse(getDetailedEntity(req.targetHeatId()));
-        broadcastHeatUpdate(tgtResp);
         return List.of(srcResp, tgtResp);
     }
 

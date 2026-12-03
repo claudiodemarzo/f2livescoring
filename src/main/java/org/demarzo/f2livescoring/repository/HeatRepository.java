@@ -33,6 +33,9 @@ public interface HeatRepository extends JpaRepository<Heat, Long> {
         """)
     List<Heat> findAllWithScheduledTimeAndLanes();
 
+    @Query("select h.workout.id from Heat h where h.id = :id")
+    Optional<Long> findWorkoutIdById(@Param("id") Long id);
+
     @Lock(LockModeType.PESSIMISTIC_WRITE)
     @Query("select h from Heat h where h.id = :id")
     Optional<Heat> findByIdForUpdate(@Param("id") Long id);
