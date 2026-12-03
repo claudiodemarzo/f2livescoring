@@ -74,8 +74,16 @@ public class HeatService {
         return Math.floorMod(id != null ? id : 0L, LOCK_STRIPES);
     }
 
+    public static boolean isWorkoutReleasedToPublic(Workout workout, Instant now) {
+        return workout != null
+                && workout.getStatus() == WorkoutStatus.PUBLISHED
+                && (workout.getReleaseAt() == null || !workout.getReleaseAt().isAfter(now));
+    }
+
     @Transactional(readOnly = true)
     public List<HeatResponse> findAll(Long workoutId, Long arenaId, Long divisionId) {
+        boolean isStaff = AuthContext.current().atLeast(Role.JUDGE);
+        Instant now = Instant.now();
         List<Heat> heats;
         if (workoutId != null) {
             heats = heatRepository.findAllByWorkoutIdOrderByHeatNumberAsc(workoutId);
@@ -87,6 +95,7 @@ public class HeatService {
             heats = heatRepository.findAllByOrderByScheduledStartTimeAscHeatNumberAsc();
         }
         return heats.stream()
+                .filter(h -> isStaff || isWorkoutReleasedToPublic(h.getWorkout(), now))
                 .filter(h -> workoutId == null || h.getWorkout().getId().equals(workoutId))
                 .filter(h -> arenaId == null || h.getArena().getId().equals(arenaId))
                 .filter(h -> divisionId == null || h.getWorkout().getDivision().getId().equals(divisionId))
@@ -96,7 +105,12 @@ public class HeatService {
 
     @Transactional(readOnly = true)
     public HeatResponse findById(Long id) {
-        return toResponse(getDetailedEntity(id));
+        Heat heat = getDetailedEntity(id);
+        if (!AuthContext.current().atLeast(Role.JUDGE)
+                && !isWorkoutReleasedToPublic(heat.getWorkout(), Instant.now())) {
+            throw new ResourceNotFoundException("Heat not found: " + id);
+        }
+        return toResponse(heat);
     }
 
     @Transactional

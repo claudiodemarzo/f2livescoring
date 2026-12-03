@@ -101,10 +101,13 @@ public class BroadcastService {
     @Transactional(readOnly = true)
     public SpeakerHeatBriefing getSpeakerHeatBriefing(Long heatId) {
         Heat heat = heatService.getDetailedEntity(heatId);
+        boolean includeUnpublished = AuthContext.current().atLeast(Role.JUDGE);
+        if (!includeUnpublished && !HeatService.isWorkoutReleasedToPublic(heat.getWorkout(), Instant.now())) {
+            throw new ResourceNotFoundException("Heat not found: " + heatId);
+        }
         HeatResponse heatResponse = heatService.toResponse(heat);
         Long divisionId = heat.getWorkout().getDivision().getId();
 
-        boolean includeUnpublished = AuthContext.current().atLeast(Role.JUDGE);
         DivisionLeaderboardResponse leaderboard = leaderboardService.getDivisionLeaderboard(divisionId, includeUnpublished);
         boolean hasAnyScores = leaderboard.standings().stream()
                 .anyMatch(row -> row.placements().stream()
@@ -212,22 +215,28 @@ public class BroadcastService {
                 config.getLogoUrl()
         );
 
+        Instant now = Instant.now();
         HeatResponse activeHeat = null;
         if (state.getActiveHeatId() != null) {
             activeHeat = heatRepository.findByIdDetailed(state.getActiveHeatId())
+                    .filter(h -> HeatService.isWorkoutReleasedToPublic(h.getWorkout(), now))
                     .map(heatService::toPublicResponse)
                     .orElse(null);
         } else {
-            List<Heat> live = heatRepository.findAllByStatusInOrderByScheduledStartTimeAscHeatNumberAsc(
-                    List.of(HeatStatus.RUNNING, HeatStatus.COUNTDOWN, HeatStatus.PAUSED, HeatStatus.WARMUP));
-            if (!live.isEmpty()) {
-                activeHeat = heatService.toPublicResponse(heatService.getDetailedEntity(live.get(0).getId()));
-            }
+            activeHeat = heatRepository
+                    .findAllByStatusInOrderByScheduledStartTimeAscHeatNumberAsc(
+                            List.of(HeatStatus.RUNNING, HeatStatus.COUNTDOWN, HeatStatus.PAUSED, HeatStatus.WARMUP))
+                    .stream()
+                    .filter(h -> HeatService.isWorkoutReleasedToPublic(h.getWorkout(), now))
+                    .findFirst()
+                    .map(h -> heatService.toPublicResponse(heatService.getDetailedEntity(h.getId())))
+                    .orElse(null);
         }
 
         List<HeatResponse> upcomingHeats = heatRepository
                 .findAllByStatusInOrderByScheduledStartTimeAscHeatNumberAsc(List.of(HeatStatus.SCHEDULED, HeatStatus.WARMUP))
                 .stream()
+                .filter(h -> HeatService.isWorkoutReleasedToPublic(h.getWorkout(), now))
                 .limit(5)
                 .map(h -> heatService.toPublicResponse(heatService.getDetailedEntity(h.getId())))
                 .toList();
@@ -235,6 +244,7 @@ public class BroadcastService {
         List<HeatResponse> finishedHeats = heatRepository
                 .findAllByStatusInOrderByScheduledStartTimeAscHeatNumberAsc(List.of(HeatStatus.FINISHED, HeatStatus.COMPLETED))
                 .stream()
+                .filter(h -> HeatService.isWorkoutReleasedToPublic(h.getWorkout(), now))
                 .sorted(Comparator.comparing(Heat::getTimerStoppedAt, Comparator.nullsLast(Comparator.reverseOrder())))
                 .limit(3)
                 .map(h -> heatService.toPublicResponse(heatService.getDetailedEntity(h.getId())))
@@ -271,9 +281,11 @@ public class BroadcastService {
         SlideResponse activeSlide = null;
         if (state.getActiveSlideId() != null) {
             activeSlide = slideRepository.findById(state.getActiveSlideId())
+                    .filter(BroadcastSlide::isActive)
                     .map(this::toSlideResponse)
                     .orElse(null);
-        } else if (!activeSlides.isEmpty()) {
+        }
+        if (activeSlide == null && !activeSlides.isEmpty()) {
             activeSlide = activeSlides.get(0);
         }
 
