@@ -26,7 +26,9 @@ import java.time.Duration;
 import java.time.Instant;
 import java.time.LocalDateTime;
 import java.util.*;
+import java.util.concurrent.locks.Lock;
 import java.util.concurrent.locks.ReentrantLock;
+import java.util.concurrent.locks.ReentrantReadWriteLock;
 
 @Slf4j
 @Service
@@ -50,10 +52,11 @@ public class HeatService {
     // Lock hierarchy (strict DAG, never acquire a lower-level lock while holding a higher-level lock):
     // Level 0: heatGenerationLock (cross-arena judge & workout heat generation serialization)
     // Level 1: workoutLocks[stripe(workoutId)]
-    // Level 2: heatLocks[stripe(heatId)] (sorted ascending stripe index when acquiring two heats)
+    // Level 2: heatLocks[stripe(heatId)] (RW lock: writeLock for heat mutations/timer/lane-assign/swap sorted ascending; readLock for live judging)
+    // Level 3: LiveJudgingService.laneLocks[stripe(heatId, laneNumber)]
     private final ReentrantLock heatGenerationLock = new ReentrantLock();
     private final ReentrantLock[] workoutLocks = createLockStripes();
-    private final ReentrantLock[] heatLocks = createLockStripes();
+    private final ReentrantReadWriteLock[] heatLocks = createReadWriteLockStripes();
 
     private static ReentrantLock[] createLockStripes() {
         ReentrantLock[] locks = new ReentrantLock[LOCK_STRIPES];
@@ -63,12 +66,24 @@ public class HeatService {
         return locks;
     }
 
+    private static ReentrantReadWriteLock[] createReadWriteLockStripes() {
+        ReentrantReadWriteLock[] locks = new ReentrantReadWriteLock[LOCK_STRIPES];
+        for (int i = 0; i < LOCK_STRIPES; i++) {
+            locks[i] = new ReentrantReadWriteLock();
+        }
+        return locks;
+    }
+
     private ReentrantLock lockForWorkout(Long workoutId) {
         return workoutLocks[stripeIndex(workoutId)];
     }
 
-    private ReentrantLock lockForHeat(Long heatId) {
-        return heatLocks[stripeIndex(heatId)];
+    private Lock writeLockForHeat(Long heatId) {
+        return heatLocks[stripeIndex(heatId)].writeLock();
+    }
+
+    Lock readLockForHeat(Long heatId) {
+        return heatLocks[stripeIndex(heatId)].readLock();
     }
 
     private int stripeIndex(Long id) {
@@ -153,7 +168,7 @@ public class HeatService {
     }
 
     public HeatResponse update(Long id, HeatRequest req) {
-        ReentrantLock lock = lockForHeat(id);
+        Lock lock = writeLockForHeat(id);
         lock.lock();
         try {
             return transactionTemplate.execute(status -> doUpdate(id, req));
@@ -243,7 +258,7 @@ public class HeatService {
     }
 
     public void delete(Long id) {
-        ReentrantLock lock = lockForHeat(id);
+        Lock lock = writeLockForHeat(id);
         lock.lock();
         try {
             transactionTemplate.executeWithoutResult(status -> {
@@ -476,7 +491,7 @@ public class HeatService {
         Long workoutId = heatRepository.findWorkoutIdById(heatId)
                 .orElseThrow(() -> new ResourceNotFoundException("Heat not found: " + heatId));
         ReentrantLock workoutLock = lockForWorkout(workoutId);
-        ReentrantLock heatLock = lockForHeat(heatId);
+        Lock heatLock = writeLockForHeat(heatId);
         workoutLock.lock();
         try {
             heatLock.lock();
@@ -571,8 +586,8 @@ public class HeatService {
     public List<HeatResponse> swapLanes(SwapLanesRequest req) {
         int s1 = stripeIndex(req.sourceHeatId());
         int s2 = stripeIndex(req.targetHeatId());
-        ReentrantLock firstLock = heatLocks[Math.min(s1, s2)];
-        ReentrantLock secondLock = (s1 != s2) ? heatLocks[Math.max(s1, s2)] : null;
+        Lock firstLock = heatLocks[Math.min(s1, s2)].writeLock();
+        Lock secondLock = (s1 != s2) ? heatLocks[Math.max(s1, s2)].writeLock() : null;
 
         firstLock.lock();
         try {
@@ -652,7 +667,7 @@ public class HeatService {
     }
 
     public HeatResponse controlTimer(Long heatId, String action, Integer countdownOverride) {
-        ReentrantLock lock = lockForHeat(heatId);
+        Lock lock = writeLockForHeat(heatId);
         lock.lock();
         try {
             HeatResponse response = transactionTemplate.execute(status -> doControlTimer(heatId, action, countdownOverride));
@@ -681,6 +696,9 @@ public class HeatService {
             case "start" -> {
                 if (heat.getStatus() != HeatStatus.SCHEDULED && heat.getStatus() != HeatStatus.WARMUP) {
                     throw new BadRequestException("Cannot start heat from status " + heat.getStatus());
+                }
+                if (countdownOverride != null && countdownOverride < 0) {
+                    throw new BadRequestException("countdownSeconds must be >= 0");
                 }
                 int countdown = countdownOverride != null ? countdownOverride : heat.getCountdownSeconds();
                 heat.setCountdownSeconds(Math.max(0, countdown));
@@ -737,6 +755,10 @@ public class HeatService {
                         && heat.getStatus() != HeatStatus.PAUSED) {
                     throw new BadRequestException("Cannot stop heat in status " + heat.getStatus());
                 }
+                if ((heat.getStatus() == HeatStatus.COUNTDOWN || heat.getStatus() == HeatStatus.PAUSED)
+                        && heat.computeElapsedMillis(now) < 0) {
+                    throw new BadRequestException("Cannot stop heat while countdown is still active; use 'reset' to cancel");
+                }
                 if (heat.getStatus() == HeatStatus.PAUSED && heat.getTimerPausedAt() != null) {
                     heat.setTimerStoppedAt(heat.getTimerPausedAt());
                 } else {
@@ -752,6 +774,10 @@ public class HeatService {
                         && heat.getStatus() != HeatStatus.PAUSED) {
                     throw new BadRequestException("Cannot complete heat in status " + heat.getStatus());
                 }
+                if ((heat.getStatus() == HeatStatus.COUNTDOWN || heat.getStatus() == HeatStatus.PAUSED)
+                        && heat.computeElapsedMillis(now) < 0) {
+                    throw new BadRequestException("Cannot complete heat while countdown is still active; use 'reset' to cancel");
+                }
                 if (heat.getStatus() == HeatStatus.PAUSED && heat.getTimerPausedAt() != null) {
                     heat.setTimerStoppedAt(heat.getTimerPausedAt());
                 } else if (heat.getTimerStoppedAt() == null) {
@@ -761,6 +787,9 @@ public class HeatService {
                 heat.setStatus(HeatStatus.COMPLETED);
             }
             case "reset" -> {
+                if (heat.getStatus() == HeatStatus.COMPLETED) {
+                    throw new ConflictException("Cannot reset a COMPLETED heat");
+                }
                 heat.setStatus(HeatStatus.SCHEDULED);
                 heat.setTimerStartedAt(null);
                 heat.setTimerPausedAt(null);
@@ -1021,10 +1050,6 @@ public class HeatService {
                 }
                 return compareNullableAsc(a.getLastTiebreakSeconds(), b.getLastTiebreakSeconds());
             }
-            int blockCmp = Integer.compare(b.getCurrentBlockIndex(), a.getCurrentBlockIndex());
-            if (blockCmp != 0) {
-                return blockCmp;
-            }
             int repCmp = Integer.compare(b.getCurrentReps(), a.getCurrentReps());
             if (repCmp != 0) {
                 return repCmp;
@@ -1049,10 +1074,6 @@ public class HeatService {
         }
 
         // REPS / AMRAP / CALORIES / DISTANCE / WATTS / POINTS: higher reps wins regardless of FINISHED vs ACTIVE
-        int blockCmp = Integer.compare(b.getCurrentBlockIndex(), a.getCurrentBlockIndex());
-        if (blockCmp != 0) {
-            return blockCmp;
-        }
         int repCmp = Integer.compare(b.getCurrentReps(), a.getCurrentReps());
         if (repCmp != 0) {
             return repCmp;

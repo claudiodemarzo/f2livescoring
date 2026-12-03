@@ -1038,7 +1038,19 @@ class LiveJudgingAndHeatStressTest {
     void timer_countdownNegativeElapsedAndResetClearsAllLaneProgress() throws Exception {
         long divId = createDivision("CountdownResetDiv", 1);
         long arenaId = createArena("CountdownResetArena", 2);
-        long wId = createSimpleWorkout(divId, "CD WOD", 1, WorkoutBlockType.FOR_TIME, ScoreType.TIME);
+        // 2-block workout so currentBlockIndex=1 in the reset-clearing fixture below is within bounds (0..1)
+        long wId = postJson("/api/v1/workouts", ADMIN_KEY, """
+                {
+                  "name": "CD WOD",
+                  "eventNumber": 1,
+                  "divisionId": %d,
+                  "status": "PUBLISHED",
+                  "blocks": [
+                    {"name": "Part A", "blockType": "FOR_TIME", "timeCapSeconds": 300, "scored": true, "scoreLabel": "E1A", "scoreType": "TIME", "pointsMultiplier": 1.0},
+                    {"name": "Part B", "blockType": "FOR_TIME", "timeCapSeconds": 300, "scored": true, "scoreLabel": "E1B", "scoreType": "TIME", "pointsMultiplier": 1.0}
+                  ]
+                }
+                """.formatted(divId)).get("id").asLong();
         long p1 = createParticipant(divId, "CD Athlete");
         long heatId = createHeat(wId, arenaId, 1, "2026-12-01T09:00:00", 15, 5).get("id").asLong();
         assignLane(heatId, 1, p1, null);

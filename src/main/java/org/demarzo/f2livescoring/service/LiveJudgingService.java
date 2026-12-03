@@ -23,6 +23,7 @@ import java.math.RoundingMode;
 import java.time.Instant;
 import java.util.EnumSet;
 import java.util.Set;
+import java.util.concurrent.locks.Lock;
 import java.util.concurrent.locks.ReentrantLock;
 
 @Slf4j
@@ -60,16 +61,22 @@ public class LiveJudgingService {
     public HeatResponse updateLaneLive(Long heatId, int laneNumber, LiveLaneUpdateRequest req) {
         validateRequest(req);
 
-        ReentrantLock lock = lockForLane(heatId, laneNumber);
-        lock.lock();
+        Lock heatReadLock = heatService.readLockForHeat(heatId);
+        ReentrantLock laneLock = lockForLane(heatId, laneNumber);
+        heatReadLock.lock();
         try {
-            HeatResponse heatResponse = transactionTemplate.execute(status -> doUpdateLaneLive(heatId, laneNumber, req));
-            if (heatResponse != null) {
-                heatService.broadcastHeatUpdate(heatResponse);
+            laneLock.lock();
+            try {
+                HeatResponse heatResponse = transactionTemplate.execute(status -> doUpdateLaneLive(heatId, laneNumber, req));
+                if (heatResponse != null) {
+                    heatService.broadcastHeatUpdate(heatResponse);
+                }
+                return heatResponse;
+            } finally {
+                laneLock.unlock();
             }
-            return heatResponse;
         } finally {
-            lock.unlock();
+            heatReadLock.unlock();
         }
     }
 
@@ -86,6 +93,11 @@ public class LiveJudgingService {
         if (!JUDGING_ALLOWED_STATUSES.contains(heat.getStatus())) {
             throw new ConflictException("Cannot record live judging updates while heat is in status " + heat.getStatus());
         }
+        boolean inActiveCountdown = (heat.getStatus() == HeatStatus.COUNTDOWN || heat.getStatus() == HeatStatus.PAUSED)
+                && heat.computeElapsedMillis(now) < 0;
+        if (inActiveCountdown && (req.liveStatus() == LaneLiveStatus.FINISHED || req.finishTimeSeconds() != null)) {
+            throw new BadRequestException("Cannot mark lane FINISHED or record finishTimeSeconds while heat countdown is still active");
+        }
 
         String judgeCode = req.judgeCode() != null && !req.judgeCode().isBlank()
                 ? req.judgeCode().trim()
@@ -97,6 +109,12 @@ public class LiveJudgingService {
         }
 
         if (req.currentBlockIndex() != null) {
+            int blockCount = heat.getWorkout().getBlocks() != null ? heat.getWorkout().getBlocks().size() : 0;
+            int maxAllowedIndex = Math.max(0, blockCount - 1);
+            if (req.currentBlockIndex() > maxAllowedIndex) {
+                throw new BadRequestException("currentBlockIndex " + req.currentBlockIndex()
+                        + " is out of bounds for workout with " + blockCount + " block(s) (valid: 0.." + maxAllowedIndex + ")");
+            }
             lane.setCurrentBlockIndex(req.currentBlockIndex());
         }
         if (req.currentRound() != null) {
@@ -108,13 +126,21 @@ public class LiveJudgingService {
         if (req.currentReps() != null) {
             lane.setCurrentReps(req.currentReps());
         } else if (req.repDelta() != null) {
-            lane.setCurrentReps(Math.max(0, lane.getCurrentReps() + req.repDelta()));
+            long nextReps = (long) lane.getCurrentReps() + req.repDelta();
+            if (nextReps > Integer.MAX_VALUE) {
+                throw new BadRequestException("repDelta causes currentReps to overflow maximum allowed integer value");
+            }
+            lane.setCurrentReps((int) Math.max(0L, nextReps));
         }
 
         if (req.noRepCount() != null) {
             lane.setNoRepCount(req.noRepCount());
         } else if (req.noRepDelta() != null) {
-            lane.setNoRepCount(Math.max(0, lane.getNoRepCount() + req.noRepDelta()));
+            long nextNoReps = (long) lane.getNoRepCount() + req.noRepDelta();
+            if (nextNoReps > Integer.MAX_VALUE) {
+                throw new BadRequestException("noRepDelta causes noRepCount to overflow maximum allowed integer value");
+            }
+            lane.setNoRepCount((int) Math.max(0L, nextNoReps));
         }
 
         if (req.currentWeight() != null) {
@@ -125,6 +151,9 @@ public class LiveJudgingService {
         }
 
         if (req.liveStatus() != null) {
+            if (req.liveStatus() != LaneLiveStatus.FINISHED && req.finishTimeSeconds() != null) {
+                throw new BadRequestException("finishTimeSeconds can only be set when liveStatus is FINISHED");
+            }
             lane.setLiveStatus(req.liveStatus());
             if (req.liveStatus() == LaneLiveStatus.FINISHED) {
                 if (req.finishTimeSeconds() != null) {
@@ -133,13 +162,16 @@ public class LiveJudgingService {
                     long elapsedMs = Math.max(0L, heat.computeElapsedMillis(now));
                     lane.setFinishTimeSeconds(BigDecimal.valueOf(elapsedMs).divide(BigDecimal.valueOf(1000), 3, RoundingMode.HALF_UP));
                 }
+            } else {
+                lane.setFinishTimeSeconds(null);
             }
-        } else if (lane.getLiveStatus() == LaneLiveStatus.WAITING) {
-            lane.setLiveStatus(LaneLiveStatus.ACTIVE);
-        }
-
-        if (req.finishTimeSeconds() != null) {
-            lane.setFinishTimeSeconds(req.finishTimeSeconds());
+        } else {
+            if (lane.getLiveStatus() == LaneLiveStatus.WAITING) {
+                lane.setLiveStatus(LaneLiveStatus.ACTIVE);
+            }
+            if (req.finishTimeSeconds() != null) {
+                lane.setFinishTimeSeconds(req.finishTimeSeconds());
+            }
         }
 
         lane.setLastUpdatedAt(now);
