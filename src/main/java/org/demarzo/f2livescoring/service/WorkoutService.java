@@ -22,6 +22,10 @@ import org.springframework.transaction.annotation.Transactional;
 import java.math.BigDecimal;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.Collections;
+import java.util.Comparator;
+import java.util.HashSet;
+import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Objects;
 import java.util.Set;
@@ -95,6 +99,10 @@ public class WorkoutService {
         if (workoutRepository.existsByDivisionIdAndEventNumberAndIdNot(division.getId(), req.eventNumber(), workout.getId())) {
             throw new ConflictException("Workout with eventNumber " + req.eventNumber()
                     + " already exists in division " + division.getId());
+        }
+        if (!Objects.equals(workout.getEventNumber(), req.eventNumber())
+                && participantRepository.existsByDivisionIdAndCutAfterEventNumberIsNotNull(workout.getDivision().getId())) {
+            throw new ConflictException("Cannot change workout eventNumber after competition cuts have been applied in this division");
         }
         workout.setDivision(division);
         applyWorkoutFields(workout, req);
@@ -184,6 +192,9 @@ public class WorkoutService {
     @Transactional
     public ApplyCutResponse applyCut(Long workoutId, ApplyCutRequest req) {
         Workout workout = getEntity(workoutId);
+        if (workout.getStatus() == WorkoutStatus.ARCHIVED) {
+            throw new ConflictException("Cannot apply a competition cut on an archived workout");
+        }
         Long divisionId = workout.getDivision().getId();
         int eventNumber = workout.getEventNumber();
         int topN = req.topN();
@@ -265,20 +276,182 @@ public class WorkoutService {
         List<WorkoutBlock> existingBlocks = workout.getBlocks();
         List<WorkoutBlockRequest> incoming = blockRequests != null ? blockRequests : List.of();
 
-        // Remove trailing blocks only if not referenced by scores
-        for (int i = existingBlocks.size() - 1; i >= incoming.size(); i--) {
-            WorkoutBlock toRemove = existingBlocks.get(i);
-            if (toRemove.getId() != null && scoreRepository.existsByWorkoutBlockId(toRemove.getId())) {
-                throw new ConflictException("Cannot remove workout block " + toRemove.getId() + " because scores exist for it");
+        int m = existingBlocks.size();
+        int n = incoming.size();
+
+        boolean[] incomingScored = new boolean[n];
+        ScoreType[] incomingScoreTypes = new ScoreType[n];
+        String[] incomingLabels = new String[n];
+        int scoredCounter = 0;
+        for (int i = 0; i < n; i++) {
+            WorkoutBlockRequest br = incoming.get(i);
+            boolean isScored = br.scored() != null ? br.scored() : (br.blockType() != WorkoutBlockType.REST);
+            incomingScored[i] = isScored;
+            if (isScored) {
+                scoredCounter++;
+                ScoreType resolvedType = br.scoreType() != null ? br.scoreType() : inferDefaultScoreType(br.blockType());
+                if (resolvedType == null) {
+                    throw new BadRequestException("Scored workout block of type " + br.blockType() + " must specify a valid scoreType");
+                }
+                incomingScoreTypes[i] = resolvedType;
+                String defaultLabel = n == 1
+                        ? String.valueOf(workout.getEventNumber())
+                        : workout.getEventNumber() + String.valueOf((char) ('A' + scoredCounter - 1));
+                incomingLabels[i] = br.scoreLabel() != null && !br.scoreLabel().isBlank()
+                        ? br.scoreLabel().trim()
+                        : defaultLabel;
+            } else {
+                incomingScoreTypes[i] = null;
+                incomingLabels[i] = br.scoreLabel() != null && !br.scoreLabel().isBlank() ? br.scoreLabel().trim() : null;
             }
-            existingBlocks.remove(i);
         }
 
-        int scoredCounter = 0;
-        for (int i = 0; i < incoming.size(); i++) {
+        // Snapshot existing blocks and which ones already have recorded scores
+        List<WorkoutBlock> existingSnapshot = new ArrayList<>(existingBlocks);
+        Set<Long> blocksWithScores = new HashSet<>();
+        for (WorkoutBlock b : existingSnapshot) {
+            if (b.getId() != null && scoreRepository.existsByWorkoutBlockId(b.getId())) {
+                blocksWithScores.add(b.getId());
+            }
+        }
+
+        boolean[] existingUsed = new boolean[m];
+        WorkoutBlock[] matched = new WorkoutBlock[n];
+
+        // Pass 1: exact scored identity (scoreLabel + scoreType)
+        for (int i = 0; i < n; i++) {
+            if (!incomingScored[i] || incomingLabels[i] == null) {
+                continue;
+            }
+            for (int j = 0; j < m; j++) {
+                if (existingUsed[j]) {
+                    continue;
+                }
+                WorkoutBlock ex = existingSnapshot.get(j);
+                if (ex.isScored()
+                        && ex.getScoreLabel() != null
+                        && incomingLabels[i].equalsIgnoreCase(ex.getScoreLabel())
+                        && Objects.equals(incomingScoreTypes[i], ex.getScoreType())) {
+                    matched[i] = ex;
+                    existingUsed[j] = true;
+                    break;
+                }
+            }
+        }
+
+        // Pass 2: same scoreLabel (catches scored=true->false or scoreType mutations on an existing labeled block)
+        for (int i = 0; i < n; i++) {
+            if (matched[i] != null || incomingLabels[i] == null) {
+                continue;
+            }
+            for (int j = 0; j < m; j++) {
+                if (existingUsed[j]) {
+                    continue;
+                }
+                WorkoutBlock ex = existingSnapshot.get(j);
+                if (ex.getScoreLabel() != null && incomingLabels[i].equalsIgnoreCase(ex.getScoreLabel())) {
+                    matched[i] = ex;
+                    existingUsed[j] = true;
+                    break;
+                }
+            }
+        }
+
+        // Pass 3: same name + blockType + scored + scoreType (for unlabeled blocks like REST or unnamed blocks)
+        for (int i = 0; i < n; i++) {
+            if (matched[i] != null) {
+                continue;
+            }
             WorkoutBlockRequest br = incoming.get(i);
-            boolean reused = i < existingBlocks.size();
-            WorkoutBlock block = reused ? existingBlocks.get(i) : new WorkoutBlock();
+            for (int j = 0; j < m; j++) {
+                if (existingUsed[j]) {
+                    continue;
+                }
+                WorkoutBlock ex = existingSnapshot.get(j);
+                if (ex.isScored() == incomingScored[i]
+                        && ex.getWorkoutBlockType() == br.blockType()
+                        && Objects.equals(ex.getScoreType(), incomingScoreTypes[i])
+                        && Objects.equals(ex.getName(), br.name())) {
+                    matched[i] = ex;
+                    existingUsed[j] = true;
+                    break;
+                }
+            }
+        }
+
+        // Pass 4a: remaining scored blocks matching same scoreType (e.g. label renamed)
+        for (int i = 0; i < n; i++) {
+            if (matched[i] != null || !incomingScored[i]) {
+                continue;
+            }
+            for (int j = 0; j < m; j++) {
+                if (existingUsed[j]) {
+                    continue;
+                }
+                WorkoutBlock ex = existingSnapshot.get(j);
+                if (ex.isScored() && Objects.equals(ex.getScoreType(), incomingScoreTypes[i])) {
+                    matched[i] = ex;
+                    existingUsed[j] = true;
+                    break;
+                }
+            }
+        }
+
+        // Pass 4b: safe reuse ONLY for remaining existing blocks that have NO recorded scores
+        for (int i = 0; i < n; i++) {
+            if (matched[i] != null) {
+                continue;
+            }
+            for (int j = 0; j < m; j++) {
+                if (existingUsed[j]) {
+                    continue;
+                }
+                WorkoutBlock ex = existingSnapshot.get(j);
+                if (ex.getId() == null || !blocksWithScores.contains(ex.getId())) {
+                    matched[i] = ex;
+                    existingUsed[j] = true;
+                    break;
+                }
+            }
+        }
+
+        // Validate BEFORE mutating any persistent state
+        for (int j = 0; j < m; j++) {
+            if (!existingUsed[j]) {
+                WorkoutBlock toRemove = existingSnapshot.get(j);
+                if (toRemove.getId() != null && blocksWithScores.contains(toRemove.getId())) {
+                    throw new ConflictException("Cannot remove workout block " + toRemove.getId() + " because scores exist for it");
+                }
+            }
+        }
+        for (int i = 0; i < n; i++) {
+            WorkoutBlock ex = matched[i];
+            if (ex != null && ex.getId() != null && blocksWithScores.contains(ex.getId())) {
+                if (!incomingScored[i]) {
+                    throw new ConflictException("Cannot mark workout block " + ex.getId() + " as unscored because scores exist for it");
+                }
+                if (!Objects.equals(ex.getScoreType(), incomingScoreTypes[i])) {
+                    throw new ConflictException("Cannot change scoreType of workout block " + ex.getId()
+                            + " from " + ex.getScoreType() + " to " + incomingScoreTypes[i]
+                            + " because scores already exist");
+                }
+            }
+        }
+
+        // Remove only genuinely removed, scoreless blocks from the managed collection
+        Set<WorkoutBlock> kept = Collections.newSetFromMap(new IdentityHashMap<>());
+        for (WorkoutBlock ex : matched) {
+            if (ex != null) {
+                kept.add(ex);
+            }
+        }
+        existingBlocks.removeIf(b -> !kept.contains(b));
+
+        // Update matched blocks in-place and append brand-new blocks
+        for (int i = 0; i < n; i++) {
+            WorkoutBlockRequest br = incoming.get(i);
+            boolean reused = matched[i] != null;
+            WorkoutBlock block = reused ? matched[i] : new WorkoutBlock();
 
             block.setOrderIndex(br.orderIndex() != null ? br.orderIndex() : i);
             block.setName(br.name());
@@ -286,24 +459,9 @@ public class WorkoutService {
             block.setRounds(br.rounds());
             block.setTimeCapSeconds(br.timeCapSeconds());
             block.setIntervalSeconds(br.intervalSeconds());
-
-            boolean isScored = br.scored() != null ? br.scored() : (br.blockType() != WorkoutBlockType.REST);
-            if (reused && !isScored && block.getId() != null && scoreRepository.existsByWorkoutBlockId(block.getId())) {
-                throw new ConflictException("Cannot mark workout block " + block.getId() + " as unscored because scores exist for it");
-            }
-            block.setScored(isScored);
-            if (isScored) {
-                scoredCounter++;
-                String defaultLabel = incoming.size() == 1
-                        ? String.valueOf(workout.getEventNumber())
-                        : workout.getEventNumber() + String.valueOf((char) ('A' + scoredCounter - 1));
-                block.setScoreLabel(br.scoreLabel() != null && !br.scoreLabel().isBlank() ? br.scoreLabel().trim() : defaultLabel);
-                block.setScoreType(br.scoreType() != null ? br.scoreType() : inferDefaultScoreType(br.blockType()));
-            } else {
-                block.setScoreLabel(br.scoreLabel());
-                block.setScoreType(null);
-            }
-
+            block.setScored(incomingScored[i]);
+            block.setScoreLabel(incomingLabels[i]);
+            block.setScoreType(incomingScoreTypes[i]);
             block.setTargetTotalReps(br.targetTotalReps());
             block.setTiebreakEnabled(Boolean.TRUE.equals(br.tiebreakEnabled()));
             block.setTiebreakLabel(br.tiebreakLabel());
@@ -328,6 +486,8 @@ public class WorkoutService {
                 workout.addBlock(block);
             }
         }
+
+        existingBlocks.sort(Comparator.comparingInt(WorkoutBlock::getOrderIndex));
     }
 
     private Movement resolveMovement(WorkoutMovementRequest mr) {
@@ -354,6 +514,7 @@ public class WorkoutService {
 
     public WorkoutResponse toResponse(Workout w) {
         List<WorkoutBlockResponse> blocks = w.getBlocks().stream()
+                .sorted(Comparator.comparingInt(WorkoutBlock::getOrderIndex))
                 .map(b -> new WorkoutBlockResponse(
                         b.getId(),
                         b.getOrderIndex(),
