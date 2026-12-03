@@ -1,8 +1,10 @@
 package org.demarzo.f2livescoring.dto;
 
 import jakarta.validation.constraints.DecimalMin;
+import jakarta.validation.constraints.Digits;
 import jakarta.validation.constraints.Min;
 import jakarta.validation.constraints.NotNull;
+import jakarta.validation.constraints.Size;
 import org.demarzo.f2livescoring.model.HeatStatus;
 import org.demarzo.f2livescoring.model.LaneLiveStatus;
 import org.demarzo.f2livescoring.model.SeedingStrategy;
@@ -21,7 +23,7 @@ public final class HeatDtos {
             @NotNull Long workoutId,
             @NotNull Long arenaId,
             @Min(1) Integer heatNumber,
-            String name,
+            @Size(max = 200) String name,
             LocalDateTime scheduledStartTime,
             @Min(1) Integer durationMinutes,
             @Min(0) Integer countdownSeconds
@@ -80,10 +82,10 @@ public final class HeatDtos {
             Integer repDelta,
             Integer noRepDelta,
             @Min(0) Integer noRepCount,
-            @DecimalMin("0.0") BigDecimal currentWeight,
-            @DecimalMin("0.0") BigDecimal tiebreakSeconds,
-            @DecimalMin("0.0") BigDecimal finishTimeSeconds,
-            String judgeCode
+            @DecimalMin("0.0") @Digits(integer = 8, fraction = 2) BigDecimal currentWeight,
+            @DecimalMin("0.0") @Digits(integer = 7, fraction = 3) BigDecimal tiebreakSeconds,
+            @DecimalMin("0.0") @Digits(integer = 7, fraction = 3) BigDecimal finishTimeSeconds,
+            @Size(max = 64) String judgeCode
     ) {
     }
 

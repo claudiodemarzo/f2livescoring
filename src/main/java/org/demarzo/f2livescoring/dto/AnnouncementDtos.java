@@ -1,6 +1,7 @@
 package org.demarzo.f2livescoring.dto;
 
 import jakarta.validation.constraints.NotBlank;
+import jakarta.validation.constraints.Size;
 import org.demarzo.f2livescoring.model.AnnouncementPriority;
 
 import java.time.Instant;
@@ -11,7 +12,7 @@ public final class AnnouncementDtos {
     }
 
     public record AnnouncementRequest(
-            @NotBlank String title,
+            @NotBlank @Size(max = 200) String title,
             @NotBlank String message,
             AnnouncementPriority priority,
             Long targetDivisionId,

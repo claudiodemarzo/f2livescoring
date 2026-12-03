@@ -2,6 +2,7 @@ package org.demarzo.f2livescoring.dto;
 
 import jakarta.validation.constraints.Min;
 import jakarta.validation.constraints.NotBlank;
+import jakarta.validation.constraints.Size;
 
 public final class ArenaDtos {
 
@@ -9,7 +10,7 @@ public final class ArenaDtos {
     }
 
     public record ArenaRequest(
-            @NotBlank String name,
+            @NotBlank @Size(max = 150) String name,
             @Min(1) Integer laneCount,
             String description,
             Boolean active

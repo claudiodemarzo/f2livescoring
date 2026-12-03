@@ -1,6 +1,7 @@
 package org.demarzo.f2livescoring.dto;
 
 import jakarta.validation.constraints.NotBlank;
+import jakarta.validation.constraints.Size;
 
 import java.time.Instant;
 
@@ -14,8 +15,8 @@ public final class JudgeNoteDtos {
             Long heatId,
             @NotBlank String message,
             Boolean pinned,
-            String authorName,
-            String judgeCode
+            @Size(max = 150) String authorName,
+            @Size(max = 64) String judgeCode
     ) {
     }
 

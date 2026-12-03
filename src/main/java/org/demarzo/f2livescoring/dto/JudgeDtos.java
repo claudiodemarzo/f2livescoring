@@ -1,6 +1,7 @@
 package org.demarzo.f2livescoring.dto;
 
 import jakarta.validation.constraints.NotBlank;
+import jakarta.validation.constraints.Size;
 
 public final class JudgeDtos {
 
@@ -8,9 +9,9 @@ public final class JudgeDtos {
     }
 
     public record JudgeRequest(
-            @NotBlank String name,
-            @NotBlank String surname,
-            String code,
+            @NotBlank @Size(max = 120) String name,
+            @NotBlank @Size(max = 120) String surname,
+            @Size(max = 64) String code,
             Boolean headJudge,
             Boolean active,
             String notes

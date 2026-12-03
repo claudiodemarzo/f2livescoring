@@ -3,6 +3,7 @@ package org.demarzo.f2livescoring.dto;
 import jakarta.validation.constraints.Min;
 import jakarta.validation.constraints.NotBlank;
 import jakarta.validation.constraints.NotNull;
+import jakarta.validation.constraints.Size;
 import org.demarzo.f2livescoring.model.BroadcastScene;
 import org.demarzo.f2livescoring.model.SlideType;
 
@@ -17,13 +18,13 @@ public final class BroadcastDtos {
     }
 
     public record SlideRequest(
-            @NotBlank String title,
+            @NotBlank @Size(max = 200) String title,
             @NotNull SlideType slideType,
-            String subtitle,
+            @Size(max = 255) String subtitle,
             String bodyText,
-            String imageUrl,
-            String backgroundColor,
-            String textColor,
+            @Size(max = 500) String imageUrl,
+            @Size(max = 32) String backgroundColor,
+            @Size(max = 32) String textColor,
             @Min(1) Integer durationSeconds,
             Integer displayOrder,
             Boolean active
@@ -50,7 +51,7 @@ public final class BroadcastDtos {
             Long activeHeatId,
             Long activeDivisionId,
             Long activeSlideId,
-            String tickerText
+            @Size(max = 500) String tickerText
     ) {
     }
 
