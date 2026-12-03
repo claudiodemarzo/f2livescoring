@@ -1,5 +1,6 @@
 package org.demarzo.f2livescoring.handlers;
 
+import jakarta.persistence.OptimisticLockException;
 import jakarta.servlet.http.HttpServletRequest;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
@@ -7,6 +8,7 @@ import org.demarzo.f2livescoring.config.F2Properties;
 import org.demarzo.f2livescoring.dto.ErrorDto;
 import org.demarzo.f2livescoring.exception.*;
 import org.springframework.dao.DataIntegrityViolationException;
+import org.springframework.orm.ObjectOptimisticLockingFailureException;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.http.converter.HttpMessageNotReadableException;
@@ -62,6 +64,12 @@ public class GlobalExceptionHandler {
     public ResponseEntity<ErrorDto> handleDataIntegrity(DataIntegrityViolationException ex, HttpServletRequest request) {
         log.warn("Data integrity violation on {}: {}", request.getRequestURI(), ex.getMostSpecificCause().getMessage());
         return buildResponse(HttpStatus.CONFLICT, "Data integrity constraint violation (duplicate or referenced resource)", request, null, ex);
+    }
+
+    @ExceptionHandler({ObjectOptimisticLockingFailureException.class, OptimisticLockException.class})
+    public ResponseEntity<ErrorDto> handleOptimisticLock(Exception ex, HttpServletRequest request) {
+        log.warn("Concurrent modification conflict on {}: {}", request.getRequestURI(), ex.getMessage());
+        return buildResponse(HttpStatus.CONFLICT, "Resource was modified concurrently; please retry", request, null, ex);
     }
 
     @ExceptionHandler(UnauthorizedException.class)

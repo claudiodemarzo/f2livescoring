@@ -50,4 +50,8 @@ public class Appeal {
 
     @Column(name = "resolved_at")
     private Instant resolvedAt;
+
+    @Version
+    @Column(nullable = false)
+    private Long version = 0L;
 }

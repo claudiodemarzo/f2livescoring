@@ -7,4 +7,5 @@ import java.util.List;
 
 public interface ScoreAuditLogRepository extends JpaRepository<ScoreAuditLog, Long> {
     List<ScoreAuditLog> findAllByScoreIdOrderByCreatedAtDesc(Long scoreId);
+    List<ScoreAuditLog> findAllByScoreIdOrderByCreatedAtDescIdDesc(Long scoreId);
 }

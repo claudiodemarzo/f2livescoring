@@ -67,7 +67,7 @@ public class ScoreService {
 
     @Transactional
     public ScoreResponse submitOrUpdate(SubmitScoreRequest req) {
-        Participant participant = participantRepository.findById(req.participantId())
+        Participant participant = participantRepository.findByIdForUpdate(req.participantId())
                 .orElseThrow(() -> new ResourceNotFoundException("Participant not found: " + req.participantId()));
         WorkoutBlock block = workoutBlockRepository.findById(req.workoutBlockId())
                 .orElseThrow(() -> new ResourceNotFoundException("WorkoutBlock not found: " + req.workoutBlockId()));
@@ -83,7 +83,7 @@ public class ScoreService {
         AuthPrincipal principal = AuthContext.current();
         EventConfig config = eventConfigService.getOrCreateEntity();
 
-        Score score = scoreRepository.findByParticipantIdAndWorkoutBlockId(participant.getId(), block.getId())
+        Score score = scoreRepository.findByParticipantIdAndWorkoutBlockIdForUpdate(participant.getId(), block.getId())
                 .orElse(null);
 
         boolean isNew = (score == null);
@@ -151,7 +151,7 @@ public class ScoreService {
             }
         }
 
-        Score saved = scoreRepository.save(score);
+        Score saved = scoreRepository.saveAndFlush(score);
         recordAudit(
                 saved,
                 isNew ? "CREATED" : "UPDATED",
@@ -168,7 +168,7 @@ public class ScoreService {
 
     @Transactional
     public ScoreResponse confirmByAthlete(Long scoreId, ConfirmScoreRequest req) {
-        Score score = getEntity(scoreId);
+        Score score = getEntityForUpdate(scoreId);
         if (score.getStatus() == ScoreStatus.LOCKED) {
             throw new ConflictException("Score is already locked");
         }
@@ -215,7 +215,7 @@ public class ScoreService {
 
     @Transactional
     public ScoreResponse validateScore(Long scoreId, ScoreStatusActionRequest req) {
-        Score score = getEntity(scoreId);
+        Score score = getEntityForUpdate(scoreId);
         if (score.getStatus() == ScoreStatus.LOCKED) {
             throw new ConflictException("Score is locked");
         }
@@ -237,7 +237,7 @@ public class ScoreService {
 
     @Transactional
     public ScoreResponse lockScore(Long scoreId, ScoreStatusActionRequest req) {
-        Score score = getEntity(scoreId);
+        Score score = getEntityForUpdate(scoreId);
         AuthPrincipal principal = AuthContext.current();
         String previousSnapshot = snapshotJson(score);
 
@@ -322,7 +322,7 @@ public class ScoreService {
         if (!scoreRepository.existsById(scoreId)) {
             throw new ResourceNotFoundException("Score not found: " + scoreId);
         }
-        return auditLogRepository.findAllByScoreIdOrderByCreatedAtDesc(scoreId).stream()
+        return auditLogRepository.findAllByScoreIdOrderByCreatedAtDescIdDesc(scoreId).stream()
                 .map(log -> new ScoreAuditLogResponse(
                         log.getId(),
                         log.getScore().getId(),
@@ -339,6 +339,11 @@ public class ScoreService {
 
     public Score getEntity(Long id) {
         return scoreRepository.findById(id)
+                .orElseThrow(() -> new ResourceNotFoundException("Score not found: " + id));
+    }
+
+    public Score getEntityForUpdate(Long id) {
+        return scoreRepository.findByIdForUpdate(id)
                 .orElseThrow(() -> new ResourceNotFoundException("Score not found: " + id));
     }
 

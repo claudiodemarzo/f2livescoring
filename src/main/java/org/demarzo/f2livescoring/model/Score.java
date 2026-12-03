@@ -50,6 +50,14 @@ public class Score {
     @Column(nullable = false, length = 32)
     private ScoreStatus status = ScoreStatus.SUBMITTED;
 
+    @Enumerated(EnumType.STRING)
+    @Column(name = "pre_appeal_status", length = 32)
+    private ScoreStatus preAppealStatus;
+
+    @Version
+    @Column(nullable = false)
+    private Long version = 0L;
+
     @Column(name = "time_seconds", precision = 10, scale = 3)
     private BigDecimal timeSeconds;
 
