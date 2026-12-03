@@ -10,6 +10,7 @@ import org.demarzo.f2livescoring.dto.LeaderboardDtos.ScoredBlockColumn;
 import org.demarzo.f2livescoring.dto.ParticipantDtos.MemberInput;
 import org.demarzo.f2livescoring.dto.ParticipantDtos.RegisterParticipantRequest;
 import org.demarzo.f2livescoring.model.*;
+import org.demarzo.f2livescoring.repository.AthleteRepository;
 import org.demarzo.f2livescoring.repository.DivisionRepository;
 import org.demarzo.f2livescoring.repository.HeatRepository;
 import org.demarzo.f2livescoring.repository.ParticipantRepository;
@@ -19,8 +20,6 @@ import org.demarzo.f2livescoring.security.Role;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
-import java.io.BufferedReader;
-import java.io.StringReader;
 import java.time.Instant;
 import java.time.LocalDate;
 import java.util.*;
@@ -31,6 +30,7 @@ public class CsvService {
 
     private final DivisionRepository divisionRepository;
     private final ParticipantRepository participantRepository;
+    private final AthleteRepository athleteRepository;
     private final ParticipantService participantService;
     private final LeaderboardService leaderboardService;
     private final EventConfigService eventConfigService;
@@ -40,10 +40,16 @@ public class CsvService {
     /**
      * Imports participants from CSV with columns:
      * division,display_name,athlete_name,athlete_surname,email,gender,date_of_birth,box_club,country,bib_number,waiver_accepted
+     *
+     * Intentionally non-transactional at the batch level so each participant/team registration
+     * commits or rolls back independently without aborting valid rows.
      */
-    @Transactional
     public CsvImportResult importParticipantsCsv(String csvContent) {
-        if (csvContent == null || csvContent.isBlank()) {
+        if (csvContent == null) {
+            return new CsvImportResult(0, 0, 0, List.of("CSV content is empty"));
+        }
+        String normalized = csvContent.startsWith("\uFEFF") ? csvContent.substring(1) : csvContent;
+        if (normalized.isBlank()) {
             return new CsvImportResult(0, 0, 0, List.of("CSV content is empty"));
         }
 
@@ -52,12 +58,16 @@ public class CsvService {
         int imported = 0;
         int skipped = 0;
 
-        try (BufferedReader reader = new BufferedReader(new StringReader(csvContent))) {
-            String headerLine = reader.readLine();
-            if (headerLine == null) {
+        try {
+            List<CsvRecord> records = parseCsvRecords(normalized);
+            if (records.isEmpty()) {
                 return new CsvImportResult(0, 0, 0, List.of("Missing CSV header row"));
             }
-            List<String> headers = parseCsvLine(headerLine).stream()
+            CsvRecord headerRecord = records.get(0);
+            if (headerRecord.parseError() != null) {
+                return new CsvImportResult(0, 0, 0, List.of("Header row: " + headerRecord.parseError()));
+            }
+            List<String> headers = headerRecord.fields().stream()
                     .map(h -> h.trim().toLowerCase(Locale.ROOT).replace(" ", "_"))
                     .toList();
             Map<String, Integer> col = new HashMap<>();
@@ -71,15 +81,15 @@ public class CsvService {
                              String boxClub, String country, Integer bibNumber, boolean waiver) {}
 
             List<ParsedRow> parsedRows = new ArrayList<>();
-            String line;
-            int lineNum = 1;
-            while ((line = reader.readLine()) != null) {
-                lineNum++;
-                if (line.isBlank()) {
+            for (int idx = 1; idx < records.size(); idx++) {
+                CsvRecord rec = records.get(idx);
+                totalRows++;
+                if (rec.parseError() != null) {
+                    skipped++;
+                    errors.add("Row " + rec.startLine() + ": " + rec.parseError());
                     continue;
                 }
-                totalRows++;
-                List<String> values = parseCsvLine(line);
+                List<String> values = rec.fields();
                 try {
                     String divisionName = getCol(values, col, "division");
                     String athleteName = getCol(values, col, "athlete_name");
@@ -115,11 +125,11 @@ public class CsvService {
                     String waiverStr = getCol(values, col, "waiver_accepted");
                     boolean waiver = waiverStr == null || waiverStr.isBlank() || Boolean.parseBoolean(waiverStr.trim());
 
-                    parsedRows.add(new ParsedRow(lineNum, divisionName.trim(), displayName.trim(),
-                            athleteName, athleteSurname, email, gender, dob, boxClub, country, bib, waiver));
+                    parsedRows.add(new ParsedRow(rec.startLine(), divisionName.trim(), displayName.trim(),
+                            athleteName, athleteSurname, email != null ? email.trim() : null, gender, dob, boxClub, country, bib, waiver));
                 } catch (Exception ex) {
                     skipped++;
-                    errors.add("Row " + lineNum + ": " + ex.getMessage());
+                    errors.add("Row " + rec.startLine() + ": " + ex.getMessage());
                 }
             }
 
@@ -144,14 +154,21 @@ public class CsvService {
                         ParsedRow r = group.get(i);
                         if (r.athleteName() != null && !r.athleteName().isBlank()
                                 && r.athleteSurname() != null && !r.athleteSurname().isBlank()) {
-                            members.add(new MemberInput(
-                                    null,
-                                    new AthleteRequest(
-                                            r.athleteName(), r.athleteSurname(), r.email(), r.gender(),
-                                            r.dob(), r.boxClub(), r.country(), null, null, null
-                                    ),
-                                    i == 0
-                            ));
+                            Optional<Athlete> existingByEmail = (r.email() != null && !r.email().isBlank())
+                                    ? athleteRepository.findByEmailIgnoreCase(r.email())
+                                    : Optional.empty();
+                            if (existingByEmail.isPresent()) {
+                                members.add(new MemberInput(existingByEmail.get().getId(), null, i == 0));
+                            } else {
+                                members.add(new MemberInput(
+                                        null,
+                                        new AthleteRequest(
+                                                r.athleteName(), r.athleteSurname(), r.email(), r.gender(),
+                                                r.dob(), r.boxClub(), r.country(), null, null, null
+                                        ),
+                                        i == 0
+                                ));
+                            }
                         }
                     }
 
@@ -312,36 +329,121 @@ public class CsvService {
         return values.get(idx);
     }
 
-    private List<String> parseCsvLine(String line) {
-        List<String> result = new ArrayList<>();
-        StringBuilder current = new StringBuilder();
-        boolean inQuotes = false;
-        for (int i = 0; i < line.length(); i++) {
-            char c = line.charAt(i);
-            if (inQuotes) {
-                if (c == '"') {
-                    if (i + 1 < line.length() && line.charAt(i + 1) == '"') {
-                        current.append('"');
-                        i++;
+    private record CsvRecord(int startLine, List<String> fields, String parseError) {
+    }
+
+    private List<CsvRecord> parseCsvRecords(String content) {
+        List<CsvRecord> records = new ArrayList<>();
+        int pos = 0;
+        int len = content.length();
+        int lineNum = 1;
+
+        while (pos < len) {
+            int recordStartLine = lineNum;
+            List<String> fields = new ArrayList<>();
+            StringBuilder field = new StringBuilder();
+            boolean inQuotes = false;
+            boolean atFieldStart = true;
+            boolean quoteJustClosed = false;
+            String parseError = null;
+            boolean endedByNewline = false;
+
+            while (pos < len) {
+                char c = content.charAt(pos++);
+                if (inQuotes) {
+                    if (c == '"') {
+                        if (pos < len && content.charAt(pos) == '"') {
+                            field.append('"');
+                            pos++;
+                        } else {
+                            inQuotes = false;
+                            quoteJustClosed = true;
+                        }
+                    } else if (c == '\r') {
+                        if (pos < len && content.charAt(pos) == '\n') {
+                            pos++;
+                        }
+                        lineNum++;
+                        field.append('\n');
+                    } else if (c == '\n') {
+                        lineNum++;
+                        field.append('\n');
                     } else {
-                        inQuotes = false;
+                        field.append(c);
                     }
                 } else {
-                    current.append(c);
-                }
-            } else {
-                if (c == '"') {
-                    inQuotes = true;
-                } else if (c == ',') {
-                    result.add(current.toString());
-                    current.setLength(0);
-                } else {
-                    current.append(c);
+                    if (quoteJustClosed) {
+                        if (c == ',') {
+                            fields.add(field.toString());
+                            field.setLength(0);
+                            atFieldStart = true;
+                            quoteJustClosed = false;
+                        } else if (c == '\r') {
+                            if (pos < len && content.charAt(pos) == '\n') {
+                                pos++;
+                            }
+                            lineNum++;
+                            fields.add(field.toString());
+                            endedByNewline = true;
+                            break;
+                        } else if (c == '\n') {
+                            lineNum++;
+                            fields.add(field.toString());
+                            endedByNewline = true;
+                            break;
+                        } else if (c != ' ' && c != '\t') {
+                            parseError = "Unexpected character '" + c + "' after closing quote";
+                        }
+                    } else if (atFieldStart && c == '"') {
+                        inQuotes = true;
+                        atFieldStart = false;
+                    } else if (c == ',') {
+                        fields.add(field.toString());
+                        field.setLength(0);
+                        atFieldStart = true;
+                    } else if (c == '\r') {
+                        if (pos < len && content.charAt(pos) == '\n') {
+                            pos++;
+                        }
+                        lineNum++;
+                        fields.add(field.toString());
+                        endedByNewline = true;
+                        break;
+                    } else if (c == '\n') {
+                        lineNum++;
+                        fields.add(field.toString());
+                        endedByNewline = true;
+                        break;
+                    } else if (c == '"') {
+                        parseError = "Unescaped quote in unquoted field";
+                        field.append(c);
+                        atFieldStart = false;
+                    } else {
+                        field.append(c);
+                        atFieldStart = false;
+                    }
                 }
             }
+
+            if (!endedByNewline) {
+                if (inQuotes) {
+                    parseError = "Unclosed quoted field";
+                    fields.add(field.toString());
+                } else if (field.length() > 0 || !fields.isEmpty()) {
+                    fields.add(field.toString());
+                }
+            }
+
+            if (fields.isEmpty()) {
+                continue;
+            }
+            if (parseError == null && fields.size() == 1 && fields.get(0).isBlank()) {
+                continue;
+            }
+            records.add(new CsvRecord(recordStartLine, fields, parseError));
         }
-        result.add(current.toString());
-        return result;
+
+        return records;
     }
 
     private String csv(Object value) {
@@ -349,9 +451,28 @@ public class CsvService {
             return "";
         }
         String s = value.toString();
+        if (!(value instanceof Number) && isFormulaTrigger(s)) {
+            s = "'" + s;
+        }
         if (s.contains(",") || s.contains("\"") || s.contains("\n") || s.contains("\r")) {
             return "\"" + s.replace("\"", "\"\"") + "\"";
         }
         return s;
+    }
+
+    private boolean isFormulaTrigger(String s) {
+        if (s.isEmpty() || s.equals("-")) {
+            return false;
+        }
+        char first = s.charAt(0);
+        if (first == '=' || first == '+' || first == '-' || first == '@' || first == '\t' || first == '\r') {
+            return true;
+        }
+        String trimmed = s.stripLeading();
+        if (!trimmed.isEmpty()) {
+            char c = trimmed.charAt(0);
+            return c == '=' || c == '+' || c == '-' || c == '@';
+        }
+        return false;
     }
 }

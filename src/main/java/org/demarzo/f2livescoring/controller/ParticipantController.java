@@ -115,7 +115,7 @@ public class ParticipantController {
     @PostMapping(value = "/import-csv", consumes = {MediaType.TEXT_PLAIN_VALUE, "text/csv"})
     @RequireRole(Role.ADMIN)
     @Operation(summary = "Bulk import participants from CSV payload")
-    public ResponseEntity<CsvImportResult> importCsv(@RequestBody String csvContent) {
+    public ResponseEntity<CsvImportResult> importCsv(@RequestBody(required = false) String csvContent) {
         return ResponseEntity.ok(csvService.importParticipantsCsv(csvContent));
     }
 
