@@ -64,7 +64,7 @@ public class JudgeNoteService {
                 ? req.judgeCode().trim()
                 : AuthContext.current().judgeCode();
         Judge judge = (code != null && !code.isBlank())
-                ? judgeRepository.findByCodeIgnoreCase(code).orElse(null)
+                ? judgeRepository.findByCodeIgnoreCase(code).filter(Judge::isActive).orElse(null)
                 : null;
         note.setJudge(judge);
 
