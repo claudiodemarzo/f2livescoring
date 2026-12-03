@@ -3,6 +3,7 @@ package org.demarzo.f2livescoring.service;
 import lombok.RequiredArgsConstructor;
 import org.demarzo.f2livescoring.dto.JudgeNoteDtos.JudgeNoteRequest;
 import org.demarzo.f2livescoring.dto.JudgeNoteDtos.JudgeNoteResponse;
+import org.demarzo.f2livescoring.exception.BadRequestException;
 import org.demarzo.f2livescoring.exception.ResourceNotFoundException;
 import org.demarzo.f2livescoring.model.Heat;
 import org.demarzo.f2livescoring.model.Judge;
@@ -16,6 +17,8 @@ import org.demarzo.f2livescoring.security.AuthContext;
 import org.springframework.messaging.simp.SimpMessagingTemplate;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionSynchronization;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 
 import java.time.Instant;
 import java.util.List;
@@ -35,8 +38,14 @@ public class JudgeNoteService {
         List<JudgeNote> notes;
         if (heatId != null) {
             notes = judgeNoteRepository.findAllByHeatIdOrderByPinnedDescCreatedAtDesc(heatId);
+            if (workoutId != null) {
+                notes = notes.stream()
+                        .filter(n -> (n.getWorkout() != null && n.getWorkout().getId().equals(workoutId))
+                                || (n.getHeat() != null && n.getHeat().getWorkout().getId().equals(workoutId)))
+                        .toList();
+            }
         } else if (workoutId != null) {
-            notes = judgeNoteRepository.findAllByWorkoutIdOrderByPinnedDescCreatedAtDesc(workoutId);
+            notes = judgeNoteRepository.findAllByWorkoutOrHeatWorkoutOrderByPinnedDescCreatedAtDesc(workoutId);
         } else {
             notes = judgeNoteRepository.findAllByOrderByPinnedDescCreatedAtDesc();
         }
@@ -45,6 +54,10 @@ public class JudgeNoteService {
 
     @Transactional
     public JudgeNoteResponse create(JudgeNoteRequest req) {
+        if (req == null || req.message() == null || req.message().isBlank()) {
+            throw new BadRequestException("Judge note message must not be blank");
+        }
+
         JudgeNote note = new JudgeNote();
 
         String code = (req.judgeCode() != null && !req.judgeCode().isBlank())
@@ -65,24 +78,46 @@ public class JudgeNoteService {
         }
         note.setAuthorName(author);
 
+        Workout workout = null;
         if (req.workoutId() != null) {
-            Workout workout = workoutRepository.findById(req.workoutId())
+            workout = workoutRepository.findById(req.workoutId())
                     .orElseThrow(() -> new ResourceNotFoundException("Workout not found: " + req.workoutId()));
-            note.setWorkout(workout);
         }
+        Heat heat = null;
         if (req.heatId() != null) {
-            Heat heat = heatRepository.findById(req.heatId())
+            heat = heatRepository.findById(req.heatId())
                     .orElseThrow(() -> new ResourceNotFoundException("Heat not found: " + req.heatId()));
-            note.setHeat(heat);
+            Workout heatWorkout = heat.getWorkout();
+            if (workout != null && !workout.getId().equals(heatWorkout.getId())) {
+                throw new BadRequestException("Heat " + heat.getId() + " does not belong to workout " + workout.getId());
+            }
+            if (workout == null) {
+                workout = heatWorkout;
+            }
         }
+        note.setWorkout(workout);
+        note.setHeat(heat);
 
         note.setMessage(req.message().trim());
         note.setPinned(Boolean.TRUE.equals(req.pinned()));
         note.setCreatedAt(Instant.now());
 
-        JudgeNoteResponse response = toResponse(judgeNoteRepository.save(note));
-        messagingTemplate.convertAndSend("/topic/judge-notes", response);
+        JudgeNoteResponse response = toResponse(judgeNoteRepository.saveAndFlush(note));
+        sendAfterCommit("/topic/judge-notes", response);
         return response;
+    }
+
+    private void sendAfterCommit(String destination, Object payload) {
+        if (TransactionSynchronizationManager.isActualTransactionActive()) {
+            TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+                @Override
+                public void afterCommit() {
+                    messagingTemplate.convertAndSend(destination, payload);
+                }
+            });
+        } else {
+            messagingTemplate.convertAndSend(destination, payload);
+        }
     }
 
     @Transactional
