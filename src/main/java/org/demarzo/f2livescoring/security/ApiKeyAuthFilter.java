@@ -5,18 +5,22 @@ import jakarta.servlet.ServletException;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
 import lombok.RequiredArgsConstructor;
+import org.demarzo.f2livescoring.config.F2Properties;
 import org.demarzo.f2livescoring.dto.ErrorDto;
 import org.demarzo.f2livescoring.exception.UnauthorizedException;
 import org.springframework.core.Ordered;
 import org.springframework.core.annotation.Order;
+import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
 import org.springframework.stereotype.Component;
+import org.springframework.web.cors.CorsConfiguration;
 import org.springframework.web.filter.OncePerRequestFilter;
 import tools.jackson.databind.ObjectMapper;
 
 import java.io.IOException;
 import java.time.Instant;
+import java.util.List;
 import java.util.Map;
 
 @Component
@@ -25,6 +29,7 @@ import java.util.Map;
 public class ApiKeyAuthFilter extends OncePerRequestFilter {
 
     private final ApiKeyService apiKeyService;
+    private final F2Properties properties;
     private final ObjectMapper objectMapper;
 
     @Override
@@ -45,6 +50,7 @@ public class ApiKeyAuthFilter extends OncePerRequestFilter {
             AuthContext.set(principal);
             filterChain.doFilter(request, response);
         } catch (UnauthorizedException ex) {
+            applyCorsHeadersIfAllowed(request, response);
             response.setStatus(HttpStatus.UNAUTHORIZED.value());
             response.setContentType(MediaType.APPLICATION_JSON_VALUE);
             ErrorDto error = new ErrorDto(
@@ -59,6 +65,23 @@ public class ApiKeyAuthFilter extends OncePerRequestFilter {
             objectMapper.writeValue(response.getWriter(), error);
         } finally {
             AuthContext.clear();
+        }
+    }
+
+    private void applyCorsHeadersIfAllowed(HttpServletRequest request, HttpServletResponse response) {
+        String origin = request.getHeader(HttpHeaders.ORIGIN);
+        if (origin == null || origin.isBlank()) {
+            return;
+        }
+        CorsConfiguration config = new CorsConfiguration();
+        config.setAllowedOriginPatterns(properties.getCors().getAllowedOriginList());
+        config.setAllowedMethods(List.of("GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"));
+        config.setAllowedHeaders(List.of("*"));
+        config.setExposedHeaders(List.of("Content-Disposition"));
+        String allowedOrigin = config.checkOrigin(origin);
+        if (allowedOrigin != null) {
+            response.setHeader(HttpHeaders.ACCESS_CONTROL_ALLOW_ORIGIN, allowedOrigin);
+            response.addHeader(HttpHeaders.VARY, HttpHeaders.ORIGIN);
         }
     }
 }

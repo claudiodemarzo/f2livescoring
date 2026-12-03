@@ -49,6 +49,7 @@ public class ParticipantController {
     }
 
     @GetMapping("/by-code/{checkInCode}")
+    @RequireRole(Role.JUDGE)
     @Operation(summary = "Lookup participant by check-in QR code")
     public ResponseEntity<ParticipantResponse> findByCheckInCode(@PathVariable String checkInCode) {
         return ResponseEntity.ok(participantService.findByCheckInCode(checkInCode));

@@ -332,7 +332,7 @@ public class ParticipantService {
                 participant.getDivision().getName(),
                 participant.getBibNumber(),
                 participant.isCheckedIn(),
-                participant.getCheckInCode(),
+                staff ? participant.getCheckInCode() : null,
                 rank,
                 items
         );
@@ -469,7 +469,7 @@ public class ParticipantService {
         return String.format("%04d", RANDOM.nextInt(10000));
     }
 
-    public ParticipantResponse toResponse(Participant p, boolean includePin) {
+    public ParticipantResponse toResponse(Participant p, boolean includePrivateFields) {
         List<ParticipantMemberResponse> memberResponses = p.getMembers().stream()
                 .map(m -> new ParticipantMemberResponse(
                         m.getAthlete().getId(),
@@ -492,11 +492,11 @@ public class ParticipantService {
                 p.getStatus(),
                 p.isWaiverAccepted(),
                 p.getWaiverAcceptedAt(),
-                jsonHelper.toObjectMap(p.getCustomFieldsJson()),
-                p.getCheckInCode(),
+                includePrivateFields ? jsonHelper.toObjectMap(p.getCustomFieldsJson()) : null,
+                includePrivateFields ? p.getCheckInCode() : null,
                 p.isCheckedIn(),
                 p.getCheckedInAt(),
-                includePin ? p.getConfirmationPin() : null,
+                includePrivateFields ? p.getConfirmationPin() : null,
                 p.getCutAfterEventNumber(),
                 p.getRegisteredAt(),
                 memberResponses

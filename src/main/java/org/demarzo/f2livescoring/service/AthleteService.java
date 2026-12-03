@@ -6,6 +6,8 @@ import org.demarzo.f2livescoring.dto.AthleteDtos.AthleteResponse;
 import org.demarzo.f2livescoring.exception.ResourceNotFoundException;
 import org.demarzo.f2livescoring.model.Athlete;
 import org.demarzo.f2livescoring.repository.AthleteRepository;
+import org.demarzo.f2livescoring.security.AuthContext;
+import org.demarzo.f2livescoring.security.Role;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
@@ -86,14 +88,18 @@ public class AthleteService {
     }
 
     public AthleteResponse toResponse(Athlete athlete) {
+        return toResponse(athlete, AuthContext.current().atLeast(Role.JUDGE));
+    }
+
+    public AthleteResponse toResponse(Athlete athlete, boolean includePii) {
         return new AthleteResponse(
                 athlete.getId(),
                 athlete.getName(),
                 athlete.getSurname(),
                 athlete.getFullName().trim(),
-                athlete.getEmail(),
+                includePii ? athlete.getEmail() : null,
                 athlete.getGender(),
-                athlete.getDateOfBirth(),
+                includePii ? athlete.getDateOfBirth() : null,
                 athlete.getBoxClub(),
                 athlete.getCountry(),
                 athlete.getBio(),
