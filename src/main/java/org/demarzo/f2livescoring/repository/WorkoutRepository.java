@@ -13,6 +13,8 @@ public interface WorkoutRepository extends JpaRepository<Workout, Long> {
     List<Workout> findAllByOrderByDivisionIdAscEventNumberAsc();
     List<Workout> findAllByDivisionIdOrderByEventNumberAsc(Long divisionId);
     List<Workout> findAllByDivisionIdAndStatusOrderByEventNumberAsc(Long divisionId, WorkoutStatus status);
+    boolean existsByDivisionIdAndEventNumber(Long divisionId, Integer eventNumber);
+    boolean existsByDivisionIdAndEventNumberAndIdNot(Long divisionId, Integer eventNumber, Long id);
 
     @Query("select distinct w from Workout w left join fetch w.blocks b where w.id = :id")
     Optional<Workout> findByIdWithBlocks(@Param("id") Long id);

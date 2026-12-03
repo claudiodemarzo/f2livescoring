@@ -5,11 +5,14 @@ import org.demarzo.f2livescoring.dto.LeaderboardDtos.DivisionLeaderboardResponse
 import org.demarzo.f2livescoring.dto.LeaderboardDtos.LeaderboardRow;
 import org.demarzo.f2livescoring.dto.WorkoutDtos.*;
 import org.demarzo.f2livescoring.exception.BadRequestException;
+import org.demarzo.f2livescoring.exception.ConflictException;
 import org.demarzo.f2livescoring.exception.ResourceNotFoundException;
 import org.demarzo.f2livescoring.model.*;
 import org.demarzo.f2livescoring.repository.DivisionRepository;
+import org.demarzo.f2livescoring.repository.HeatRepository;
 import org.demarzo.f2livescoring.repository.MovementRepository;
 import org.demarzo.f2livescoring.repository.ParticipantRepository;
+import org.demarzo.f2livescoring.repository.ScoreRepository;
 import org.demarzo.f2livescoring.repository.WorkoutRepository;
 import org.demarzo.f2livescoring.security.AuthContext;
 import org.demarzo.f2livescoring.security.Role;
@@ -20,6 +23,7 @@ import java.math.BigDecimal;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Objects;
 import java.util.Set;
 import java.util.stream.Collectors;
 
@@ -31,6 +35,8 @@ public class WorkoutService {
     private final DivisionRepository divisionRepository;
     private final MovementRepository movementRepository;
     private final ParticipantRepository participantRepository;
+    private final ScoreRepository scoreRepository;
+    private final HeatRepository heatRepository;
     private final LeaderboardService leaderboardService;
 
     @Transactional(readOnly = true)
@@ -50,6 +56,11 @@ public class WorkoutService {
     @Transactional(readOnly = true)
     public WorkoutResponse findById(Long id) {
         Workout workout = getEntity(id);
+        boolean isStaff = AuthContext.current().atLeast(Role.JUDGE);
+        if (!isStaff && (workout.getStatus() != WorkoutStatus.PUBLISHED
+                || (workout.getReleaseAt() != null && workout.getReleaseAt().isAfter(Instant.now())))) {
+            throw new ResourceNotFoundException("Workout not found: " + id);
+        }
         return toResponse(workout);
     }
 
@@ -57,6 +68,10 @@ public class WorkoutService {
     public WorkoutResponse create(WorkoutRequest req) {
         Division division = divisionRepository.findById(req.divisionId())
                 .orElseThrow(() -> new ResourceNotFoundException("Division not found: " + req.divisionId()));
+        if (workoutRepository.existsByDivisionIdAndEventNumber(division.getId(), req.eventNumber())) {
+            throw new ConflictException("Workout with eventNumber " + req.eventNumber()
+                    + " already exists in division " + division.getId());
+        }
         Workout workout = new Workout();
         workout.setDivision(division);
         applyWorkoutFields(workout, req);
@@ -69,6 +84,18 @@ public class WorkoutService {
         Workout workout = getEntity(id);
         Division division = divisionRepository.findById(req.divisionId())
                 .orElseThrow(() -> new ResourceNotFoundException("Division not found: " + req.divisionId()));
+        if (!workout.getDivision().getId().equals(division.getId())) {
+            if (scoreRepository.existsByWorkoutId(workout.getId())) {
+                throw new ConflictException("Cannot change division of a workout that already has recorded scores");
+            }
+            if (!heatRepository.findAllByWorkoutIdOrderByHeatNumberAsc(workout.getId()).isEmpty()) {
+                throw new ConflictException("Cannot change division of a workout that already has scheduled heats");
+            }
+        }
+        if (workoutRepository.existsByDivisionIdAndEventNumberAndIdNot(division.getId(), req.eventNumber(), workout.getId())) {
+            throw new ConflictException("Workout with eventNumber " + req.eventNumber()
+                    + " already exists in division " + division.getId());
+        }
         workout.setDivision(division);
         applyWorkoutFields(workout, req);
         if (req.blocks() != null) {
@@ -98,10 +125,16 @@ public class WorkoutService {
         Division targetDivision = divisionRepository.findById(req.targetDivisionId())
                 .orElseThrow(() -> new ResourceNotFoundException("Target division not found: " + req.targetDivisionId()));
 
+        int targetEventNumber = req.newEventNumber() != null ? req.newEventNumber() : source.getEventNumber();
+        if (workoutRepository.existsByDivisionIdAndEventNumber(targetDivision.getId(), targetEventNumber)) {
+            throw new ConflictException("Workout with eventNumber " + targetEventNumber
+                    + " already exists in division " + targetDivision.getId());
+        }
+
         Workout copy = new Workout();
         copy.setDivision(targetDivision);
         copy.setName(req.newName() != null && !req.newName().isBlank() ? req.newName().trim() : source.getName());
-        copy.setEventNumber(req.newEventNumber() != null ? req.newEventNumber() : source.getEventNumber());
+        copy.setEventNumber(targetEventNumber);
         copy.setDescription(source.getDescription());
         copy.setMovementStandards(source.getMovementStandards());
         copy.setFlowNotes(source.getFlowNotes());
@@ -152,9 +185,23 @@ public class WorkoutService {
     public ApplyCutResponse applyCut(Long workoutId, ApplyCutRequest req) {
         Workout workout = getEntity(workoutId);
         Long divisionId = workout.getDivision().getId();
+        int eventNumber = workout.getEventNumber();
         int topN = req.topN();
 
-        DivisionLeaderboardResponse lb = leaderboardService.getDivisionLeaderboard(divisionId, true);
+        // Reset participants previously cut at this exact eventNumber so re-applying re-evaluates them cleanly
+        List<Participant> divisionParticipants = participantRepository.findAllByDivisionIdOrderByBibNumberAscDisplayNameAsc(divisionId);
+        boolean anyReset = false;
+        for (Participant p : divisionParticipants) {
+            if (Objects.equals(p.getCutAfterEventNumber(), eventNumber)) {
+                p.setCutAfterEventNumber(null);
+                anyReset = true;
+            }
+        }
+        if (anyReset) {
+            participantRepository.saveAllAndFlush(divisionParticipants);
+        }
+
+        DivisionLeaderboardResponse lb = leaderboardService.getDivisionLeaderboard(divisionId, true, eventNumber);
         List<LeaderboardRow> eligibleRows = lb.standings().stream()
                 .filter(row -> row.status() == ParticipantStatus.APPROVED && !row.cut())
                 .toList();
@@ -162,9 +209,9 @@ public class WorkoutService {
         List<Long> advancingIds = new ArrayList<>();
         List<Long> eliminatedIds = new ArrayList<>();
 
-        for (int i = 0; i < eligibleRows.size(); i++) {
-            LeaderboardRow row = eligibleRows.get(i);
-            if (i < topN) {
+        // Preserve ties at the cut line: advance all eligible participants with overallRank <= topN
+        for (LeaderboardRow row : eligibleRows) {
+            if (row.overallRank() <= topN) {
                 advancingIds.add(row.participantId());
             } else {
                 eliminatedIds.add(row.participantId());
@@ -172,17 +219,16 @@ public class WorkoutService {
         }
 
         Set<Long> eliminatedSet = eliminatedIds.stream().collect(Collectors.toSet());
-        List<Participant> divisionParticipants = participantRepository.findAllByDivisionIdOrderByBibNumberAscDisplayNameAsc(divisionId);
         for (Participant p : divisionParticipants) {
             if (eliminatedSet.contains(p.getId())) {
-                p.setCutAfterEventNumber(workout.getEventNumber());
+                p.setCutAfterEventNumber(eventNumber);
             }
         }
         participantRepository.saveAll(divisionParticipants);
 
         return new ApplyCutResponse(
                 divisionId,
-                workout.getEventNumber(),
+                eventNumber,
                 advancingIds.size(),
                 eliminatedIds.size(),
                 advancingIds,
@@ -216,14 +262,24 @@ public class WorkoutService {
     }
 
     private void replaceBlocks(Workout workout, List<WorkoutBlockRequest> blockRequests) {
-        workout.getBlocks().clear();
-        if (blockRequests == null || blockRequests.isEmpty()) {
-            return;
+        List<WorkoutBlock> existingBlocks = workout.getBlocks();
+        List<WorkoutBlockRequest> incoming = blockRequests != null ? blockRequests : List.of();
+
+        // Remove trailing blocks only if not referenced by scores
+        for (int i = existingBlocks.size() - 1; i >= incoming.size(); i--) {
+            WorkoutBlock toRemove = existingBlocks.get(i);
+            if (toRemove.getId() != null && scoreRepository.existsByWorkoutBlockId(toRemove.getId())) {
+                throw new ConflictException("Cannot remove workout block " + toRemove.getId() + " because scores exist for it");
+            }
+            existingBlocks.remove(i);
         }
+
         int scoredCounter = 0;
-        for (int i = 0; i < blockRequests.size(); i++) {
-            WorkoutBlockRequest br = blockRequests.get(i);
-            WorkoutBlock block = new WorkoutBlock();
+        for (int i = 0; i < incoming.size(); i++) {
+            WorkoutBlockRequest br = incoming.get(i);
+            boolean reused = i < existingBlocks.size();
+            WorkoutBlock block = reused ? existingBlocks.get(i) : new WorkoutBlock();
+
             block.setOrderIndex(br.orderIndex() != null ? br.orderIndex() : i);
             block.setName(br.name());
             block.setWorkoutBlockType(br.blockType());
@@ -232,10 +288,13 @@ public class WorkoutService {
             block.setIntervalSeconds(br.intervalSeconds());
 
             boolean isScored = br.scored() != null ? br.scored() : (br.blockType() != WorkoutBlockType.REST);
+            if (reused && !isScored && block.getId() != null && scoreRepository.existsByWorkoutBlockId(block.getId())) {
+                throw new ConflictException("Cannot mark workout block " + block.getId() + " as unscored because scores exist for it");
+            }
             block.setScored(isScored);
             if (isScored) {
                 scoredCounter++;
-                String defaultLabel = blockRequests.size() == 1
+                String defaultLabel = incoming.size() == 1
                         ? String.valueOf(workout.getEventNumber())
                         : workout.getEventNumber() + String.valueOf((char) ('A' + scoredCounter - 1));
                 block.setScoreLabel(br.scoreLabel() != null && !br.scoreLabel().isBlank() ? br.scoreLabel().trim() : defaultLabel);
@@ -250,6 +309,7 @@ public class WorkoutService {
             block.setTiebreakLabel(br.tiebreakLabel());
             block.setPointsMultiplier(br.pointsMultiplier() != null ? br.pointsMultiplier() : BigDecimal.ONE);
 
+            block.getMovements().clear();
             if (br.movements() != null) {
                 for (int j = 0; j < br.movements().size(); j++) {
                     WorkoutMovementRequest mr = br.movements().get(j);
@@ -264,7 +324,9 @@ public class WorkoutService {
                     block.addMovement(wbm);
                 }
             }
-            workout.addBlock(block);
+            if (!reused) {
+                workout.addBlock(block);
+            }
         }
     }
 

@@ -1,6 +1,8 @@
 package org.demarzo.f2livescoring.dto;
 
 import jakarta.validation.Valid;
+import jakarta.validation.constraints.DecimalMin;
+import jakarta.validation.constraints.Digits;
 import jakarta.validation.constraints.Min;
 import jakarta.validation.constraints.NotBlank;
 import jakarta.validation.constraints.NotNull;
@@ -23,7 +25,7 @@ public final class WorkoutDtos {
             String movementName,
             Integer orderIndex,
             @Min(0) Integer reps,
-            BigDecimal volume,
+            @DecimalMin("0") @Digits(integer = 8, fraction = 2) BigDecimal volume,
             Unit unit,
             String notes
     ) {
@@ -42,7 +44,7 @@ public final class WorkoutDtos {
             @Min(0) Integer targetTotalReps,
             Boolean tiebreakEnabled,
             String tiebreakLabel,
-            BigDecimal pointsMultiplier,
+            @DecimalMin("0") @Digits(integer = 4, fraction = 2) BigDecimal pointsMultiplier,
             List<@Valid WorkoutMovementRequest> movements
     ) {
     }
@@ -67,7 +69,7 @@ public final class WorkoutDtos {
     public record CloneWorkoutRequest(
             @NotNull Long targetDivisionId,
             String newName,
-            Integer newEventNumber
+            @Min(1) Integer newEventNumber
     ) {
     }
 
