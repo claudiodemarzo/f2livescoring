@@ -13,6 +13,8 @@ import org.springframework.messaging.support.MessageHeaderAccessor;
 import org.springframework.stereotype.Component;
 
 import java.security.Principal;
+import java.util.ArrayDeque;
+import java.util.Deque;
 
 @Slf4j
 @Component
@@ -39,22 +41,77 @@ public class StompAuthChannelInterceptor implements ChannelInterceptor {
             accessor.setUser(new StompPrincipal(principal));
             log.debug("STOMP CONNECT authenticated as role={}, actor={}", principal.role(), principal.actor());
         } else if (StompCommand.SUBSCRIBE.equals(command)) {
-            String destination = accessor.getDestination();
-            if (destination != null && destination.startsWith("/topic/judge-notes")) {
+            String destination = normalizeDestination(accessor.getDestination());
+            if (destination != null && isRestrictedSubscription(destination)) {
                 requireRole(accessor.getUser(), Role.JUDGE, "Subscribing to judge-notes requires JUDGE role");
             }
         } else if (StompCommand.SEND.equals(command)) {
-            String destination = accessor.getDestination();
-            if (destination != null) {
-                if (destination.contains("/timer")) {
-                    requireRole(accessor.getUser(), Role.HEAD_JUDGE, "Timer control requires HEAD_JUDGE role");
-                } else if (destination.startsWith("/app/heats/") || destination.startsWith("/app/judge-notes")) {
-                    requireRole(accessor.getUser(), Role.JUDGE, "Live judging requires JUDGE role");
-                }
+            String destination = normalizeDestination(accessor.getDestination());
+            if (destination == null || !destination.startsWith("/app/")) {
+                rejectDirectBrokerSend(accessor.getUser(), destination);
+            }
+            if (destination.endsWith("/timer") || destination.contains("/timer/")) {
+                requireRole(accessor.getUser(), Role.HEAD_JUDGE, "Timer control requires HEAD_JUDGE role");
+            } else if (destination.startsWith("/app/heats/")
+                    || destination.equals("/app/judge-notes")
+                    || destination.startsWith("/app/judge-notes/")) {
+                requireRole(accessor.getUser(), Role.JUDGE, "Live judging requires JUDGE role");
+            } else {
+                requireRole(accessor.getUser(), Role.JUDGE, "STOMP commands require JUDGE role");
             }
         }
 
         return message;
+    }
+
+    private boolean isRestrictedSubscription(String normalizedDestination) {
+        if (normalizedDestination.equals("/topic/judge-notes")
+                || normalizedDestination.startsWith("/topic/judge-notes/")) {
+            return true;
+        }
+        // Guard against wildcard subscriptions that could match private /topic/judge-notes
+        return normalizedDestination.startsWith("/topic/")
+                && (normalizedDestination.contains("*") || normalizedDestination.contains("?"));
+    }
+
+    private void rejectDirectBrokerSend(Principal user, String destination) {
+        AuthPrincipal principal = (user instanceof StompPrincipal sp)
+                ? sp.getAuthPrincipal()
+                : AuthPrincipal.ANONYMOUS;
+        String reason = "Direct client SEND to destination '" + destination + "' is not permitted";
+        if (principal.role() == Role.PUBLIC) {
+            throw new UnauthorizedException(reason);
+        }
+        throw new ForbiddenException(reason);
+    }
+
+    static String normalizeDestination(String raw) {
+        if (raw == null) {
+            return null;
+        }
+        String trimmed = raw.trim();
+        if (trimmed.isEmpty()) {
+            return null;
+        }
+        int queryIdx = trimmed.indexOf('?');
+        if (queryIdx >= 0) {
+            trimmed = trimmed.substring(0, queryIdx);
+        }
+        String[] segments = trimmed.split("/");
+        Deque<String> stack = new ArrayDeque<>();
+        for (String segment : segments) {
+            if (segment.isEmpty() || ".".equals(segment)) {
+                continue;
+            }
+            if ("..".equals(segment)) {
+                if (!stack.isEmpty()) {
+                    stack.removeLast();
+                }
+            } else {
+                stack.addLast(segment);
+            }
+        }
+        return "/" + String.join("/", stack);
     }
 
     private void requireRole(Principal user, Role required, String reason) {

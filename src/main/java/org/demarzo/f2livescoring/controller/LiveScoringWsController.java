@@ -1,5 +1,6 @@
 package org.demarzo.f2livescoring.controller;
 
+import jakarta.validation.Valid;
 import lombok.RequiredArgsConstructor;
 import org.demarzo.f2livescoring.dto.HeatDtos.LiveLaneUpdateRequest;
 import org.demarzo.f2livescoring.dto.HeatDtos.TimerActionRequest;
@@ -28,7 +29,7 @@ public class LiveScoringWsController {
     public void handleLiveLaneUpdate(
             @DestinationVariable Long heatId,
             @DestinationVariable int laneNumber,
-            @Payload LiveLaneUpdateRequest request,
+            @Valid @Payload LiveLaneUpdateRequest request,
             Principal principal
     ) {
         runWithPrincipal(principal, () -> liveJudgingService.updateLaneLive(heatId, laneNumber, request));
@@ -37,7 +38,7 @@ public class LiveScoringWsController {
     @MessageMapping("/heats/{heatId}/timer")
     public void handleTimerCommand(
             @DestinationVariable Long heatId,
-            @Payload TimerActionRequest request,
+            @Valid @Payload TimerActionRequest request,
             Principal principal
     ) {
         runWithPrincipal(principal, () -> heatService.controlTimer(heatId, request.action(), request.countdownSeconds()));
@@ -45,7 +46,7 @@ public class LiveScoringWsController {
 
     @MessageMapping("/judge-notes")
     public void handleJudgeNote(
-            @Payload JudgeNoteRequest request,
+            @Valid @Payload JudgeNoteRequest request,
             Principal principal
     ) {
         runWithPrincipal(principal, () -> judgeNoteService.create(request));
