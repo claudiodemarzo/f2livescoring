@@ -10,6 +10,8 @@ import org.demarzo.f2livescoring.exception.ConflictException;
 import org.demarzo.f2livescoring.exception.ResourceNotFoundException;
 import org.demarzo.f2livescoring.model.*;
 import org.demarzo.f2livescoring.repository.*;
+import org.demarzo.f2livescoring.security.AuthContext;
+import org.demarzo.f2livescoring.security.Role;
 import org.springframework.messaging.simp.SimpMessagingTemplate;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
@@ -604,16 +606,41 @@ public class HeatService {
     }
 
     public void broadcastHeatUpdate(HeatResponse response) {
+        HeatResponse publicPayload = redactJudgeCodes(response);
         if (TransactionSynchronizationManager.isActualTransactionActive()) {
             TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
                 @Override
                 public void afterCommit() {
-                    messagingTemplate.convertAndSend("/topic/heats/" + response.id(), response);
+                    messagingTemplate.convertAndSend("/topic/heats/" + publicPayload.id(), publicPayload);
                 }
             });
         } else {
-            messagingTemplate.convertAndSend("/topic/heats/" + response.id(), response);
+            messagingTemplate.convertAndSend("/topic/heats/" + publicPayload.id(), publicPayload);
         }
+    }
+
+    private HeatResponse redactJudgeCodes(HeatResponse response) {
+        boolean anyJudgeCode = response.lanes().stream().anyMatch(l -> l.judgeCode() != null);
+        if (!anyJudgeCode) {
+            return response;
+        }
+        List<HeatLaneResponse> sanitizedLanes = response.lanes().stream()
+                .map(l -> new HeatLaneResponse(
+                        l.id(), l.laneNumber(), l.participantId(), l.participantName(),
+                        l.bibNumber(), l.boxClub(), l.country(),
+                        l.judgeId(), l.judgeName(), null,
+                        l.liveStatus(), l.currentBlockIndex(), l.currentRound(),
+                        l.currentMovementIndex(), l.currentReps(), l.noRepCount(),
+                        l.currentWeight(), l.lastTiebreakSeconds(), l.finishTimeSeconds(),
+                        l.liveRank(), l.lastUpdatedAt()
+                ))
+                .toList();
+        return new HeatResponse(
+                response.id(), response.workoutId(), response.eventNumber(), response.workoutName(),
+                response.divisionId(), response.divisionName(), response.arenaId(), response.arenaName(),
+                response.heatNumber(), response.name(), response.scheduledStartTime(),
+                response.durationMinutes(), response.timer(), sanitizedLanes
+        );
     }
 
     public Heat getEntity(Long id) {
@@ -675,6 +702,14 @@ public class HeatService {
     }
 
     public HeatResponse toResponse(Heat heat) {
+        return toResponse(heat, AuthContext.current().atLeast(Role.JUDGE));
+    }
+
+    public HeatResponse toPublicResponse(Heat heat) {
+        return toResponse(heat, false);
+    }
+
+    public HeatResponse toResponse(Heat heat, boolean includeJudgeCodes) {
         Instant now = Instant.now();
         long elapsedMillis = heat.computeElapsedMillis(now);
 
@@ -708,7 +743,7 @@ public class HeatService {
                         l.getParticipant() != null ? l.getParticipant().getCountry() : null,
                         l.getJudge() != null ? l.getJudge().getId() : null,
                         l.getJudge() != null ? l.getJudge().getFullName() : null,
-                        l.getJudge() != null ? l.getJudge().getCode() : null,
+                        includeJudgeCodes && l.getJudge() != null ? l.getJudge().getCode() : null,
                         l.getLiveStatus(),
                         l.getCurrentBlockIndex(),
                         l.getCurrentRound(),

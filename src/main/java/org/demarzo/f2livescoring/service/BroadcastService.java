@@ -9,9 +9,13 @@ import org.demarzo.f2livescoring.dto.LeaderboardDtos.LeaderboardRow;
 import org.demarzo.f2livescoring.exception.ResourceNotFoundException;
 import org.demarzo.f2livescoring.model.*;
 import org.demarzo.f2livescoring.repository.*;
+import org.demarzo.f2livescoring.security.AuthContext;
+import org.demarzo.f2livescoring.security.Role;
 import org.springframework.messaging.simp.SimpMessagingTemplate;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionSynchronization;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 
 import java.time.Instant;
 import java.util.*;
@@ -26,6 +30,7 @@ public class BroadcastService {
     private final BroadcastSlideRepository slideRepository;
     private final EventConfigService eventConfigService;
     private final HeatRepository heatRepository;
+    private final DivisionRepository divisionRepository;
     private final HeatService heatService;
     private final LeaderboardService leaderboardService;
     private final ParticipantRepository participantRepository;
@@ -50,6 +55,16 @@ public class BroadcastService {
 
     @Transactional
     public BroadcastStateResponse updateState(UpdateBroadcastStateRequest req) {
+        if (req.activeHeatId() != null && !heatRepository.existsById(req.activeHeatId())) {
+            throw new ResourceNotFoundException("Heat not found: " + req.activeHeatId());
+        }
+        if (req.activeDivisionId() != null && !divisionRepository.existsById(req.activeDivisionId())) {
+            throw new ResourceNotFoundException("Division not found: " + req.activeDivisionId());
+        }
+        if (req.activeSlideId() != null && !slideRepository.existsById(req.activeSlideId())) {
+            throw new ResourceNotFoundException("Broadcast slide not found: " + req.activeSlideId());
+        }
+
         BroadcastState state = getOrCreateStateEntity();
         state.setActiveScene(req.activeScene());
         state.setActiveHeatId(req.activeHeatId());
@@ -57,11 +72,24 @@ public class BroadcastService {
         state.setActiveSlideId(req.activeSlideId());
         state.setTickerText(req.tickerText());
         state.setUpdatedAt(Instant.now());
-        BroadcastState saved = stateRepository.save(state);
+        BroadcastState saved = stateRepository.saveAndFlush(state);
 
         BroadcastOverlayPayload payload = buildOverlayPayload(saved);
-        messagingTemplate.convertAndSend("/topic/broadcast", payload);
+        sendAfterCommit("/topic/broadcast", payload);
         return toStateResponse(saved);
+    }
+
+    private void sendAfterCommit(String destination, Object payload) {
+        if (TransactionSynchronizationManager.isActualTransactionActive()) {
+            TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+                @Override
+                public void afterCommit() {
+                    messagingTemplate.convertAndSend(destination, payload);
+                }
+            });
+        } else {
+            messagingTemplate.convertAndSend(destination, payload);
+        }
     }
 
     @Transactional(readOnly = true)
@@ -76,7 +104,11 @@ public class BroadcastService {
         HeatResponse heatResponse = heatService.toResponse(heat);
         Long divisionId = heat.getWorkout().getDivision().getId();
 
-        DivisionLeaderboardResponse leaderboard = leaderboardService.getDivisionLeaderboard(divisionId, true);
+        boolean includeUnpublished = AuthContext.current().atLeast(Role.JUDGE);
+        DivisionLeaderboardResponse leaderboard = leaderboardService.getDivisionLeaderboard(divisionId, includeUnpublished);
+        boolean hasAnyScores = leaderboard.standings().stream()
+                .anyMatch(row -> row.placements().stream()
+                        .anyMatch(pl -> pl.scoreId() != null || pl.rank() != null));
         Map<Long, LeaderboardRow> rowByParticipant = new HashMap<>();
         for (LeaderboardRow row : leaderboard.standings()) {
             rowByParticipant.put(row.participantId(), row);
@@ -116,7 +148,7 @@ public class BroadcastService {
                     fullParticipant.getCountry(),
                     lbRow != null ? lbRow.overallRank() : null,
                     lbRow != null ? lbRow.totalPoints() : null,
-                    lbRow != null && lbRow.overallRank() == 1,
+                    hasAnyScores && lbRow != null && lbRow.overallRank() == 1,
                     lane.getJudge() != null ? lane.getJudge().getFullName() : null,
                     lbRow != null ? lbRow.placements() : List.of(),
                     athleteDetails
@@ -183,13 +215,13 @@ public class BroadcastService {
         HeatResponse activeHeat = null;
         if (state.getActiveHeatId() != null) {
             activeHeat = heatRepository.findByIdDetailed(state.getActiveHeatId())
-                    .map(heatService::toResponse)
+                    .map(heatService::toPublicResponse)
                     .orElse(null);
         } else {
             List<Heat> live = heatRepository.findAllByStatusInOrderByScheduledStartTimeAscHeatNumberAsc(
                     List.of(HeatStatus.RUNNING, HeatStatus.COUNTDOWN, HeatStatus.PAUSED, HeatStatus.WARMUP));
             if (!live.isEmpty()) {
-                activeHeat = heatService.toResponse(heatService.getDetailedEntity(live.get(0).getId()));
+                activeHeat = heatService.toPublicResponse(heatService.getDetailedEntity(live.get(0).getId()));
             }
         }
 
@@ -197,7 +229,7 @@ public class BroadcastService {
                 .findAllByStatusInOrderByScheduledStartTimeAscHeatNumberAsc(List.of(HeatStatus.SCHEDULED, HeatStatus.WARMUP))
                 .stream()
                 .limit(5)
-                .map(h -> heatService.toResponse(heatService.getDetailedEntity(h.getId())))
+                .map(h -> heatService.toPublicResponse(heatService.getDetailedEntity(h.getId())))
                 .toList();
 
         List<HeatResponse> finishedHeats = heatRepository
@@ -205,7 +237,7 @@ public class BroadcastService {
                 .stream()
                 .sorted(Comparator.comparing(Heat::getTimerStoppedAt, Comparator.nullsLast(Comparator.reverseOrder())))
                 .limit(3)
-                .map(h -> heatService.toResponse(heatService.getDetailedEntity(h.getId())))
+                .map(h -> heatService.toPublicResponse(heatService.getDetailedEntity(h.getId())))
                 .toList();
 
         List<DivisionLeaderSummary> leaders = leaderboardService.getDivisionLeaders(false);

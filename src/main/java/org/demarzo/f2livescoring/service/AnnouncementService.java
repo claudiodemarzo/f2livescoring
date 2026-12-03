@@ -13,6 +13,8 @@ import org.demarzo.f2livescoring.security.AuthContext;
 import org.springframework.messaging.simp.SimpMessagingTemplate;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionSynchronization;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 
 import java.time.Instant;
 import java.util.List;
@@ -39,8 +41,8 @@ public class AnnouncementService {
         applyRequest(a, req);
         a.setCreatedBy(AuthContext.current().actor());
         a.setCreatedAt(Instant.now());
-        AnnouncementResponse response = toResponse(announcementRepository.save(a));
-        messagingTemplate.convertAndSend("/topic/announcements", response);
+        AnnouncementResponse response = toResponse(announcementRepository.saveAndFlush(a));
+        sendAfterCommit("/topic/announcements", response);
         return response;
     }
 
@@ -49,9 +51,22 @@ public class AnnouncementService {
         Announcement a = announcementRepository.findById(id)
                 .orElseThrow(() -> new ResourceNotFoundException("Announcement not found: " + id));
         applyRequest(a, req);
-        AnnouncementResponse response = toResponse(announcementRepository.save(a));
-        messagingTemplate.convertAndSend("/topic/announcements", response);
+        AnnouncementResponse response = toResponse(announcementRepository.saveAndFlush(a));
+        sendAfterCommit("/topic/announcements", response);
         return response;
+    }
+
+    private void sendAfterCommit(String destination, Object payload) {
+        if (TransactionSynchronizationManager.isActualTransactionActive()) {
+            TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+                @Override
+                public void afterCommit() {
+                    messagingTemplate.convertAndSend(destination, payload);
+                }
+            });
+        } else {
+            messagingTemplate.convertAndSend(destination, payload);
+        }
     }
 
     @Transactional
