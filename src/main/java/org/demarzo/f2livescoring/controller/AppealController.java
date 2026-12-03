@@ -36,13 +36,14 @@ public class AppealController {
     }
 
     @GetMapping("/{id}")
+    @RequireRole(Role.JUDGE)
     @Operation(summary = "Get appeal details by ID")
     public ResponseEntity<AppealResponse> findById(@PathVariable Long id) {
         return ResponseEntity.ok(appealService.findById(id));
     }
 
     @PostMapping
-    @Operation(summary = "Submit an appeal on a score (athletes authenticate with confirmationPin or checkInCode; staff can submit directly)")
+    @Operation(summary = "Submit an appeal on a score (athletes authenticate with confirmationPin; staff can submit directly)")
     public ResponseEntity<AppealResponse> create(@Valid @RequestBody CreateAppealRequest request) {
         return ResponseEntity.status(HttpStatus.CREATED).body(appealService.create(request));
     }

@@ -317,17 +317,24 @@ public class ScoreService {
     @Transactional
     public void markUnderAppeal(Score score, String actor, String actorRole, String reason) {
         String previousSnapshot = snapshotJson(score);
+        if (score.getStatus() != ScoreStatus.UNDER_APPEAL) {
+            score.setPreAppealStatus(score.getStatus());
+        }
         score.setStatus(ScoreStatus.UNDER_APPEAL);
         score.setUpdatedAt(Instant.now());
-        Score saved = scoreRepository.save(score);
+        Score saved = scoreRepository.saveAndFlush(score);
         recordAudit(saved, "APPEAL_OPENED", actor, actorRole, previousSnapshot, snapshotJson(saved), reason);
     }
 
     @Transactional
-    public Score applyAppealResolution(Score score, boolean approved, ScoreAdjustment adjustment, String resolutionNotes) {
+    public Score applyAppealResolution(Score score, AppealStatus decision, ScoreAdjustment adjustment, String resolutionNotes) {
+        if (score.getStatus() == ScoreStatus.LOCKED) {
+            throw new ConflictException("Cannot resolve appeal on a locked score");
+        }
         AuthPrincipal principal = AuthContext.current();
         String previousSnapshot = snapshotJson(score);
 
+        boolean approved = decision == AppealStatus.APPROVED;
         if (approved && adjustment != null) {
             if (adjustment.outcome() != null) {
                 score.setOutcome(adjustment.outcome());
@@ -355,15 +362,34 @@ public class ScoreService {
             }
         }
 
-        score.setStatus(ScoreStatus.VALIDATED);
-        score.setValidatedBy(principal.actor());
-        score.setValidatedAt(Instant.now());
+        String auditAction;
+        if (decision == AppealStatus.APPROVED) {
+            score.setStatus(ScoreStatus.VALIDATED);
+            score.setValidatedBy(principal.actor());
+            score.setValidatedAt(Instant.now());
+            auditAction = "APPEAL_APPROVED";
+        } else if (decision == AppealStatus.REJECTED) {
+            ScoreStatus restored = score.getPreAppealStatus() != null
+                    ? score.getPreAppealStatus()
+                    : (score.getValidatedAt() != null ? ScoreStatus.VALIDATED : ScoreStatus.SUBMITTED);
+            score.setStatus(restored);
+            auditAction = "APPEAL_REJECTED";
+        } else if (decision == AppealStatus.WITHDRAWN) {
+            ScoreStatus restored = score.getPreAppealStatus() != null
+                    ? score.getPreAppealStatus()
+                    : (score.getValidatedAt() != null ? ScoreStatus.VALIDATED : ScoreStatus.SUBMITTED);
+            score.setStatus(restored);
+            auditAction = "APPEAL_WITHDRAWN";
+        } else {
+            throw new BadRequestException("Unsupported terminal appeal decision: " + decision);
+        }
+        score.setPreAppealStatus(null);
         score.setUpdatedAt(Instant.now());
 
-        Score saved = scoreRepository.save(score);
+        Score saved = scoreRepository.saveAndFlush(score);
         recordAudit(
                 saved,
-                approved ? "APPEAL_APPROVED" : "APPEAL_REJECTED",
+                auditAction,
                 principal.actor(),
                 principal.role().name(),
                 previousSnapshot,

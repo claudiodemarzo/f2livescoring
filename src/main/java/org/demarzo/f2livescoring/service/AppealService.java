@@ -51,21 +51,24 @@ public class AppealService {
 
     @Transactional
     public AppealResponse create(CreateAppealRequest req) {
-        Score score = scoreService.getEntity(req.scoreId());
+        Score score = scoreService.getEntityForUpdate(req.scoreId());
         Participant participant = score.getParticipant();
 
         if (score.getStatus() == ScoreStatus.LOCKED) {
             throw new ConflictException("Cannot open an appeal on a locked score");
+        }
+        if (score.getStatus() == ScoreStatus.UNDER_APPEAL
+                || appealRepository.existsByScoreIdAndStatusIn(score.getId(), List.of(AppealStatus.OPEN, AppealStatus.UNDER_REVIEW))) {
+            throw new ConflictException("An active appeal already exists for score " + score.getId());
         }
 
         AuthPrincipal principal = AuthContext.current();
         boolean isStaff = principal.atLeast(Role.JUDGE);
         if (!isStaff) {
             String pin = req.participantPin();
-            boolean validPin = pin != null && (pin.trim().equals(participant.getConfirmationPin())
-                    || pin.trim().equalsIgnoreCase(participant.getCheckInCode()));
+            boolean validPin = pin != null && pin.trim().equals(participant.getConfirmationPin());
             if (!validPin) {
-                throw new ForbiddenException("Valid participant confirmation PIN or check-in code is required to submit an appeal");
+                throw new ForbiddenException("Valid participant confirmation PIN is required to submit an appeal");
             }
         }
 
@@ -95,8 +98,10 @@ public class AppealService {
 
     @Transactional
     public AppealResponse review(Long appealId, ReviewAppealRequest req) {
-        Appeal appeal = getEntity(appealId);
-        if (appeal.getStatus() == AppealStatus.APPROVED || appeal.getStatus() == AppealStatus.REJECTED) {
+        Appeal appeal = getEntityForUpdate(appealId);
+        if (appeal.getStatus() == AppealStatus.APPROVED
+                || appeal.getStatus() == AppealStatus.REJECTED
+                || appeal.getStatus() == AppealStatus.WITHDRAWN) {
             throw new ConflictException("Appeal is already resolved with status " + appeal.getStatus());
         }
         if (req.decision() == AppealStatus.OPEN) {
@@ -110,22 +115,28 @@ public class AppealService {
 
         if (req.decision() == AppealStatus.APPROVED || req.decision() == AppealStatus.REJECTED
                 || req.decision() == AppealStatus.WITHDRAWN) {
+            Score score = scoreService.getEntityForUpdate(appeal.getScore().getId());
             appeal.setResolvedAt(Instant.now());
             boolean approved = req.decision() == AppealStatus.APPROVED;
             scoreService.applyAppealResolution(
-                    appeal.getScore(),
-                    approved,
+                    score,
+                    req.decision(),
                     approved ? req.scoreAdjustment() : null,
                     "Appeal #" + appeal.getId() + " " + req.decision()
                             + (req.resolutionNotes() != null ? ": " + req.resolutionNotes() : "")
             );
         }
 
-        return toResponse(appealRepository.save(appeal));
+        return toResponse(appealRepository.saveAndFlush(appeal));
     }
 
     private Appeal getEntity(Long id) {
         return appealRepository.findById(id)
+                .orElseThrow(() -> new ResourceNotFoundException("Appeal not found: " + id));
+    }
+
+    private Appeal getEntityForUpdate(Long id) {
+        return appealRepository.findByIdForUpdate(id)
                 .orElseThrow(() -> new ResourceNotFoundException("Appeal not found: " + id));
     }
 

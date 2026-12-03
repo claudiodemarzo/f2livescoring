@@ -1,5 +1,9 @@
 package org.demarzo.f2livescoring.dto;
 
+import jakarta.validation.Valid;
+import jakarta.validation.constraints.DecimalMin;
+import jakarta.validation.constraints.Digits;
+import jakarta.validation.constraints.Min;
 import jakarta.validation.constraints.NotBlank;
 import jakarta.validation.constraints.NotNull;
 import org.demarzo.f2livescoring.model.AppealStatus;
@@ -24,12 +28,12 @@ public final class AppealDtos {
 
     public record ScoreAdjustment(
             ScoreOutcome outcome,
-            BigDecimal timeSeconds,
-            Integer reps,
-            BigDecimal numericValue,
-            BigDecimal tiebreakSeconds,
-            Integer penaltyReps,
-            BigDecimal penaltySeconds,
+            @DecimalMin("0") @Digits(integer = 7, fraction = 3) BigDecimal timeSeconds,
+            @Min(0) Integer reps,
+            @DecimalMin("0") @Digits(integer = 9, fraction = 3) BigDecimal numericValue,
+            @DecimalMin("0") @Digits(integer = 7, fraction = 3) BigDecimal tiebreakSeconds,
+            @Min(0) Integer penaltyReps,
+            @DecimalMin("0") @Digits(integer = 7, fraction = 3) BigDecimal penaltySeconds,
             String notes
     ) {
     }
@@ -37,7 +41,7 @@ public final class AppealDtos {
     public record ReviewAppealRequest(
             @NotNull AppealStatus decision,
             String resolutionNotes,
-            ScoreAdjustment scoreAdjustment
+            @Valid ScoreAdjustment scoreAdjustment
     ) {
     }
 
