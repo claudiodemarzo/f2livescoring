@@ -2,6 +2,7 @@ package org.demarzo.f2livescoring.dto;
 
 import jakarta.validation.constraints.DecimalMin;
 import jakarta.validation.constraints.Digits;
+import jakarta.validation.constraints.Max;
 import jakarta.validation.constraints.Min;
 import jakarta.validation.constraints.NotNull;
 import jakarta.validation.constraints.Size;
@@ -49,7 +50,7 @@ public final class HeatDtos {
             Long arenaId,
             Long workoutId,
             List<Long> heatIds,
-            @NotNull Integer shiftMinutes
+            @NotNull @Min(-525600) @Max(525600) Integer shiftMinutes
     ) {
     }
 

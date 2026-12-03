@@ -34,6 +34,7 @@ import java.util.concurrent.locks.ReentrantLock;
 public class HeatService {
 
     private static final int LOCK_STRIPES = 256;
+    private static final int MAX_SHIFT_MINUTES = 525_600; // +/- 1 year
 
     private final HeatRepository heatRepository;
     private final HeatLaneRepository heatLaneRepository;
@@ -119,6 +120,9 @@ public class HeatService {
                 .orElseThrow(() -> new ResourceNotFoundException("Workout not found: " + req.workoutId()));
         Arena arena = arenaRepository.findById(req.arenaId())
                 .orElseThrow(() -> new ResourceNotFoundException("Arena not found: " + req.arenaId()));
+        if (!arena.isActive()) {
+            throw new BadRequestException("Cannot schedule heat on inactive arena: " + arena.getName());
+        }
 
         int maxHeatNumber = heatRepository.findMaxHeatNumberByWorkoutId(workout.getId());
         int heatNumber = req.heatNumber() != null ? req.heatNumber() : maxHeatNumber + 1;
@@ -148,12 +152,61 @@ public class HeatService {
         return toResponse(heatRepository.save(heat));
     }
 
-    @Transactional
     public HeatResponse update(Long id, HeatRequest req) {
-        Heat heat = getDetailedEntity(id);
+        ReentrantLock lock = lockForHeat(id);
+        lock.lock();
+        try {
+            return transactionTemplate.execute(status -> doUpdate(id, req));
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    private HeatResponse doUpdate(Long id, HeatRequest req) {
+        Heat heat = heatRepository.findByIdForUpdate(id)
+                .orElseThrow(() -> new ResourceNotFoundException("Heat not found: " + id));
+        if (heat.getStatus() != HeatStatus.SCHEDULED && heat.getStatus() != HeatStatus.WARMUP) {
+            throw new ConflictException("Cannot update heat in status " + heat.getStatus());
+        }
+        if (req.workoutId() != null && !req.workoutId().equals(heat.getWorkout().getId())) {
+            Workout targetWorkout = workoutRepository.findById(req.workoutId())
+                    .orElseThrow(() -> new ResourceNotFoundException("Workout not found: " + req.workoutId()));
+            boolean hasAssignedParticipants = heat.getLanes().stream().anyMatch(l -> l.getParticipant() != null);
+            if (!targetWorkout.getDivision().getId().equals(heat.getWorkout().getDivision().getId())
+                    && hasAssignedParticipants) {
+                throw new BadRequestException("Cannot change heat to workout in a different division while participants are assigned");
+            }
+            if (hasAssignedParticipants) {
+                for (HeatLane lane : heat.getLanes()) {
+                    Participant p = lane.getParticipant();
+                    if (p != null) {
+                        Integer cutAfter = p.getCutAfterEventNumber();
+                        if (cutAfter != null && cutAfter < targetWorkout.getEventNumber()) {
+                            throw new BadRequestException("Assigned participant " + p.getId()
+                                    + " is cut before target workout event " + targetWorkout.getEventNumber());
+                        }
+                        if (heatLaneRepository.existsOtherLaneWithParticipantInWorkout(
+                                targetWorkout.getId(), p.getId(), heat.getId(), lane.getLaneNumber())) {
+                            throw new ConflictException("Assigned participant " + p.getId()
+                                    + " is already assigned in target workout " + targetWorkout.getId());
+                        }
+                    }
+                }
+            }
+            int targetHeatNumber = req.heatNumber() != null ? req.heatNumber() : heat.getHeatNumber();
+            if (heatRepository.existsByWorkoutIdAndHeatNumberAndIdNot(
+                    targetWorkout.getId(), targetHeatNumber, heat.getId())) {
+                throw new ConflictException("Heat number " + targetHeatNumber
+                        + " already exists for workout " + targetWorkout.getId());
+            }
+            heat.setWorkout(targetWorkout);
+        }
         if (req.arenaId() != null && !req.arenaId().equals(heat.getArena().getId())) {
             Arena arena = arenaRepository.findById(req.arenaId())
                     .orElseThrow(() -> new ResourceNotFoundException("Arena not found: " + req.arenaId()));
+            if (!arena.isActive()) {
+                throw new BadRequestException("Cannot move heat to inactive arena: " + arena.getName());
+            }
             boolean hasOccupiedOverflow = heat.getLanes().stream()
                     .anyMatch(l -> l.getLaneNumber() > arena.getLaneCount()
                             && (l.getParticipant() != null || l.getJudge() != null));
@@ -185,16 +238,25 @@ public class HeatService {
         if (req.countdownSeconds() != null) {
             heat.setCountdownSeconds(req.countdownSeconds());
         }
-        return toResponse(heatRepository.save(heat));
+        heatRepository.saveAndFlush(heat);
+        return toResponse(getDetailedEntity(id));
     }
 
-    @Transactional
     public void delete(Long id) {
-        Heat heat = getEntity(id);
-        if (heat.getStatus() != HeatStatus.SCHEDULED && heat.getStatus() != HeatStatus.WARMUP) {
-            throw new ConflictException("Cannot delete heat in status " + heat.getStatus());
+        ReentrantLock lock = lockForHeat(id);
+        lock.lock();
+        try {
+            transactionTemplate.executeWithoutResult(status -> {
+                Heat heat = heatRepository.findByIdForUpdate(id)
+                        .orElseThrow(() -> new ResourceNotFoundException("Heat not found: " + id));
+                if (heat.getStatus() != HeatStatus.SCHEDULED && heat.getStatus() != HeatStatus.WARMUP) {
+                    throw new ConflictException("Cannot delete heat in status " + heat.getStatus());
+                }
+                heatRepository.delete(heat);
+            });
+        } finally {
+            lock.unlock();
         }
-        heatRepository.delete(heat);
     }
 
     /**
@@ -217,6 +279,9 @@ public class HeatService {
         }
         Arena arena = arenaRepository.findById(req.arenaId())
                 .orElseThrow(() -> new ResourceNotFoundException("Arena not found: " + req.arenaId()));
+        if (!arena.isActive()) {
+            throw new BadRequestException("Cannot generate heats on inactive arena: " + arena.getName());
+        }
 
         if (Boolean.TRUE.equals(req.replaceExisting())) {
             List<Heat> oldHeats = heatRepository.findAllByWorkoutIdOrderByHeatNumberAsc(workout.getId());
@@ -373,6 +438,11 @@ public class HeatService {
 
     @Transactional
     public List<HeatResponse> shiftSchedule(ShiftScheduleRequest req) {
+        if (req.shiftMinutes() == null
+                || req.shiftMinutes() < -MAX_SHIFT_MINUTES
+                || req.shiftMinutes() > MAX_SHIFT_MINUTES) {
+            throw new BadRequestException("shiftMinutes must be between -" + MAX_SHIFT_MINUTES + " and " + MAX_SHIFT_MINUTES);
+        }
         List<Heat> targets;
         if (req.heatIds() != null && !req.heatIds().isEmpty()) {
             targets = heatRepository.findAllById(req.heatIds());
@@ -392,7 +462,11 @@ public class HeatService {
 
         for (Heat heat : eligibleTargets) {
             if (heat.getScheduledStartTime() != null) {
-                heat.setScheduledStartTime(heat.getScheduledStartTime().plusMinutes(req.shiftMinutes()));
+                LocalDateTime shifted = heat.getScheduledStartTime().plusMinutes(req.shiftMinutes());
+                if (shifted.getYear() < 1970 || shifted.getYear() > 9999) {
+                    throw new BadRequestException("Shifted scheduledStartTime is out of valid year range (1970..9999)");
+                }
+                heat.setScheduledStartTime(shifted);
             }
         }
         return heatRepository.saveAll(eligibleTargets).stream().map(this::toResponse).toList();
@@ -443,6 +517,14 @@ public class HeatService {
                     .orElseThrow(() -> new ResourceNotFoundException("Participant not found: " + req.participantId()));
             if (!participant.getDivision().getId().equals(heat.getWorkout().getDivision().getId())) {
                 throw new BadRequestException("Participant division does not match heat workout division");
+            }
+            if (participant.getStatus() != ParticipantStatus.APPROVED) {
+                throw new BadRequestException("Cannot assign participant with status " + participant.getStatus() + " to a heat lane");
+            }
+            Integer cutAfter = participant.getCutAfterEventNumber();
+            if (cutAfter != null && cutAfter < heat.getWorkout().getEventNumber()) {
+                throw new BadRequestException("Participant was cut after event " + cutAfter
+                        + " and is ineligible for event " + heat.getWorkout().getEventNumber());
             }
             if (heatLaneRepository.existsOtherLaneWithParticipantInWorkout(
                     heat.getWorkout().getId(), participant.getId(), heat.getId(), laneNumber)) {
