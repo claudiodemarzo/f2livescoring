@@ -94,6 +94,14 @@ public class ScoreService {
             throw new BadRequestException("WorkoutBlock " + block.getId() + " is not marked as scored");
         }
         Workout workout = block.getWorkout();
+        if (workout.getStatus() == WorkoutStatus.ARCHIVED) {
+            throw new ConflictException("Cannot submit scores for archived workout " + workout.getId());
+        }
+        if (participant.getStatus() == ParticipantStatus.WAITLISTED
+                || participant.getStatus() == ParticipantStatus.PENDING) {
+            throw new ConflictException("Participant " + participant.getId()
+                    + " has status " + participant.getStatus() + " and cannot submit scores");
+        }
         if (!participant.getDivision().getId().equals(workout.getDivision().getId())) {
             throw new BadRequestException("Participant division does not match workout division");
         }
@@ -146,6 +154,11 @@ public class ScoreService {
         }
 
         ScoreOutcome outcome = req.outcome() != null ? req.outcome() : ScoreOutcome.COMPLETED;
+        if (block.getScoreType() == ScoreType.TIME
+                && outcome == ScoreOutcome.COMPLETED
+                && req.timeSeconds() == null) {
+            throw new BadRequestException("timeSeconds is required for COMPLETED scores on TIME blocks");
+        }
         score.setOutcome(outcome);
         score.setTimeSeconds(req.timeSeconds());
         score.setReps(req.reps());

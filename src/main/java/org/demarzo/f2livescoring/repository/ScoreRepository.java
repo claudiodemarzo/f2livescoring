@@ -31,4 +31,5 @@ public interface ScoreRepository extends JpaRepository<Score, Long> {
     List<Score> findAllByStatus(ScoreStatus status);
     boolean existsByWorkoutId(Long workoutId);
     boolean existsByWorkoutBlockId(Long workoutBlockId);
+    boolean existsByParticipantId(Long participantId);
 }

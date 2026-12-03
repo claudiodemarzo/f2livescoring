@@ -10,6 +10,7 @@ import org.demarzo.f2livescoring.repository.DivisionRepository;
 import org.demarzo.f2livescoring.repository.HeatLaneRepository;
 import org.demarzo.f2livescoring.repository.ParticipantMemberRepository;
 import org.demarzo.f2livescoring.repository.ParticipantRepository;
+import org.demarzo.f2livescoring.repository.ScoreRepository;
 import org.demarzo.f2livescoring.security.AuthContext;
 import org.demarzo.f2livescoring.security.Role;
 import org.springframework.stereotype.Service;
@@ -39,6 +40,7 @@ public class ParticipantService {
     private final AthleteService athleteService;
     private final EventConfigService eventConfigService;
     private final HeatLaneRepository heatLaneRepository;
+    private final ScoreRepository scoreRepository;
     private final LeaderboardService leaderboardService;
     private final JsonHelper jsonHelper;
 
@@ -199,6 +201,14 @@ public class ParticipantService {
         Participant participant = getEntityWithMembers(id);
 
         if (req.divisionId() != null && !req.divisionId().equals(participant.getDivision().getId())) {
+            if (scoreRepository.existsByParticipantId(participant.getId())) {
+                throw new ConflictException("Cannot move participant " + participant.getId()
+                        + " to another division because recorded scores already exist");
+            }
+            if (!heatLaneRepository.findAllByParticipantIdOrderByHeatScheduledStartTimeAsc(participant.getId()).isEmpty()) {
+                throw new ConflictException("Cannot move participant " + participant.getId()
+                        + " to another division because heat lane assignments already exist");
+            }
             Division newDivision = divisionRepository.findByIdForUpdate(req.divisionId())
                     .orElseThrow(() -> new ResourceNotFoundException("Division not found: " + req.divisionId()));
             for (ParticipantMember m : participant.getMembers()) {
