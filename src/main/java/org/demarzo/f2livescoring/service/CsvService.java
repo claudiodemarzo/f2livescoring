@@ -9,10 +9,12 @@ import org.demarzo.f2livescoring.dto.LeaderboardDtos.LeaderboardRow;
 import org.demarzo.f2livescoring.dto.LeaderboardDtos.ScoredBlockColumn;
 import org.demarzo.f2livescoring.dto.ParticipantDtos.MemberInput;
 import org.demarzo.f2livescoring.dto.ParticipantDtos.RegisterParticipantRequest;
+import org.demarzo.f2livescoring.exception.BadRequestException;
 import org.demarzo.f2livescoring.model.*;
 import org.demarzo.f2livescoring.repository.AthleteRepository;
 import org.demarzo.f2livescoring.repository.DivisionRepository;
 import org.demarzo.f2livescoring.repository.HeatRepository;
+import org.demarzo.f2livescoring.repository.ParticipantMemberRepository;
 import org.demarzo.f2livescoring.repository.ParticipantRepository;
 import org.demarzo.f2livescoring.repository.ScoreRepository;
 import org.demarzo.f2livescoring.security.AuthContext;
@@ -30,6 +32,7 @@ public class CsvService {
 
     private final DivisionRepository divisionRepository;
     private final ParticipantRepository participantRepository;
+    private final ParticipantMemberRepository participantMemberRepository;
     private final AthleteRepository athleteRepository;
     private final ParticipantService participantService;
     private final LeaderboardService leaderboardService;
@@ -133,15 +136,23 @@ public class CsvService {
                 }
             }
 
-            // Group rows for team divisions vs individual divisions
+            // Group rows for team divisions vs individual divisions (isolate per-row division creation errors)
             Map<String, List<ParsedRow>> grouped = new LinkedHashMap<>();
             for (ParsedRow r : parsedRows) {
-                Division division = divisionRepository.findByNameIgnoreCase(r.divisionName())
-                        .orElseGet(() -> divisionRepository.save(new Division(r.divisionName())));
-                String groupKey = division.getTeamSize() > 1
-                        ? division.getId() + "::" + r.displayName().toLowerCase(Locale.ROOT)
-                        : division.getId() + "::row-" + r.lineNum();
-                grouped.computeIfAbsent(groupKey, k -> new ArrayList<>()).add(r);
+                try {
+                    if (r.divisionName().length() > 150) {
+                        throw new IllegalArgumentException("Division name exceeds maximum length of 150 characters");
+                    }
+                    Division division = divisionRepository.findByNameIgnoreCase(r.divisionName())
+                            .orElseGet(() -> divisionRepository.save(new Division(r.divisionName())));
+                    String groupKey = division.getTeamSize() > 1
+                            ? division.getId() + "::" + r.displayName().toLowerCase(Locale.ROOT)
+                            : division.getId() + "::row-" + r.lineNum();
+                    grouped.computeIfAbsent(groupKey, k -> new ArrayList<>()).add(r);
+                } catch (Exception ex) {
+                    skipped++;
+                    errors.add("Row " + r.lineNum() + ": " + ex.getMessage());
+                }
             }
 
             for (List<ParsedRow> group : grouped.values()) {
@@ -150,15 +161,27 @@ public class CsvService {
                     Division division = divisionRepository.findByNameIgnoreCase(first.divisionName())
                             .orElseThrow();
                     List<MemberInput> members = new ArrayList<>();
+                    Set<String> seenEmailsInGroup = new HashSet<>();
                     for (int i = 0; i < group.size(); i++) {
                         ParsedRow r = group.get(i);
                         if (r.athleteName() != null && !r.athleteName().isBlank()
                                 && r.athleteSurname() != null && !r.athleteSurname().isBlank()) {
-                            Optional<Athlete> existingByEmail = (r.email() != null && !r.email().isBlank())
-                                    ? athleteRepository.findByEmailIgnoreCase(r.email())
-                                    : Optional.empty();
-                            if (existingByEmail.isPresent()) {
-                                members.add(new MemberInput(existingByEmail.get().getId(), null, i == 0));
+                            Optional<Athlete> matched = Optional.empty();
+                            if (r.email() != null && !r.email().isBlank()) {
+                                String normalizedEmail = r.email().trim().toLowerCase(Locale.ROOT);
+                                if (!seenEmailsInGroup.add(normalizedEmail)) {
+                                    throw new BadRequestException("Duplicate athlete email '" + r.email() + "' within team entry '" + first.displayName() + "'");
+                                }
+                                List<Athlete> emailMatches = athleteRepository.findAllByEmailIgnoreCaseOrderByIdAsc(r.email());
+                                if (!emailMatches.isEmpty()) {
+                                    matched = emailMatches.stream()
+                                            .filter(a -> participantMemberRepository.existsByAthleteIdAndParticipantDivisionId(a.getId(), division.getId()))
+                                            .findFirst()
+                                            .or(() -> Optional.of(emailMatches.get(0)));
+                                }
+                            }
+                            if (matched.isPresent()) {
+                                members.add(new MemberInput(matched.get().getId(), null, i == 0));
                             } else {
                                 members.add(new MemberInput(
                                         null,

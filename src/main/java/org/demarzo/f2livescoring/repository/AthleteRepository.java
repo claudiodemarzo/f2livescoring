@@ -11,6 +11,7 @@ import java.util.Optional;
 public interface AthleteRepository extends JpaRepository<Athlete, Long> {
 
     Optional<Athlete> findByEmailIgnoreCase(String email);
+    List<Athlete> findAllByEmailIgnoreCaseOrderByIdAsc(String email);
 
     @Query("""
         select a from Athlete a
