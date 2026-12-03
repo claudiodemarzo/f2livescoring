@@ -43,6 +43,13 @@ public class EventConfigService {
 
     @Transactional
     public EventConfigResponse updateConfig(UpdateEventConfigRequest req) {
+        if (req.startDate() != null && req.endDate() != null && req.startDate().isAfter(req.endDate())) {
+            throw new BadRequestException("startDate cannot be after endDate");
+        }
+        if (req.registrationStartDate() != null && req.registrationEndDate() != null
+                && req.registrationStartDate().isAfter(req.registrationEndDate())) {
+            throw new BadRequestException("registrationStartDate cannot be after registrationEndDate");
+        }
         EventConfig config = getOrCreateEntity();
         config.setName(req.name().trim());
         config.setDescription(req.description());

@@ -2,6 +2,7 @@ package org.demarzo.f2livescoring.dto;
 
 import jakarta.validation.constraints.Min;
 import jakarta.validation.constraints.NotBlank;
+import jakarta.validation.constraints.Size;
 import org.demarzo.f2livescoring.model.GenderRule;
 import org.demarzo.f2livescoring.model.ScoringSystem;
 
@@ -11,7 +12,7 @@ public final class DivisionDtos {
     }
 
     public record DivisionRequest(
-            @NotBlank String name,
+            @NotBlank @Size(max = 150) String name,
             String description,
             @Min(1) Integer teamSize,
             GenderRule genderRule,

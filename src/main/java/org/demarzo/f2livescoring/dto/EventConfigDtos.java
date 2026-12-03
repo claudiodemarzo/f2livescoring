@@ -3,6 +3,7 @@ package org.demarzo.f2livescoring.dto;
 import jakarta.validation.constraints.Min;
 import jakarta.validation.constraints.NotBlank;
 import jakarta.validation.constraints.NotNull;
+import jakarta.validation.constraints.Size;
 import org.demarzo.f2livescoring.model.CustomFieldType;
 import org.demarzo.f2livescoring.model.ScoringSystem;
 import org.demarzo.f2livescoring.model.TiebreakStrategy;
@@ -17,16 +18,16 @@ public final class EventConfigDtos {
     }
 
     public record UpdateEventConfigRequest(
-            @NotBlank String name,
+            @NotBlank @Size(max = 200) String name,
             String description,
-            String location,
+            @Size(max = 255) String location,
             LocalDateTime startDate,
             LocalDateTime endDate,
             Boolean registrationOpen,
             LocalDateTime registrationStartDate,
             LocalDateTime registrationEndDate,
             String waiverText,
-            String rulebookUrl,
+            @Size(max = 500) String rulebookUrl,
             String rulebookText,
             ScoringSystem scoringSystem,
             List<@NotNull @Min(0) Integer> highPointTable,
@@ -35,9 +36,9 @@ public final class EventConfigDtos {
             TiebreakStrategy tiebreakStrategy,
             Boolean autoValidateScores,
             Boolean requireAthleteConfirmation,
-            String brandPrimaryColor,
-            String brandSecondaryColor,
-            String logoUrl
+            @Size(max = 32) String brandPrimaryColor,
+            @Size(max = 32) String brandSecondaryColor,
+            @Size(max = 500) String logoUrl
     ) {
     }
 
@@ -77,8 +78,8 @@ public final class EventConfigDtos {
     }
 
     public record CustomFieldRequest(
-            @NotBlank String fieldKey,
-            @NotBlank String label,
+            @NotBlank @Size(max = 100) String fieldKey,
+            @NotBlank @Size(max = 200) String label,
             @NotNull CustomFieldType fieldType,
             Boolean required,
             List<String> options,

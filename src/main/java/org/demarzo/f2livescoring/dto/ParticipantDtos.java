@@ -2,6 +2,7 @@ package org.demarzo.f2livescoring.dto;
 
 import jakarta.validation.Valid;
 import jakarta.validation.constraints.NotNull;
+import jakarta.validation.constraints.Size;
 import org.demarzo.f2livescoring.model.HeatStatus;
 import org.demarzo.f2livescoring.model.ParticipantStatus;
 
@@ -24,10 +25,10 @@ public final class ParticipantDtos {
 
     public record RegisterParticipantRequest(
             @NotNull Long divisionId,
-            String displayName,
+            @Size(max = 200) String displayName,
             Integer bibNumber,
-            String boxClub,
-            String country,
+            @Size(max = 150) String boxClub,
+            @Size(max = 80) String country,
             Boolean waiverAccepted,
             Map<String, Object> customFields,
             List<@Valid MemberInput> members
@@ -36,10 +37,10 @@ public final class ParticipantDtos {
 
     public record UpdateParticipantRequest(
             Long divisionId,
-            String displayName,
+            @Size(max = 200) String displayName,
             Integer bibNumber,
-            String boxClub,
-            String country,
+            @Size(max = 150) String boxClub,
+            @Size(max = 80) String country,
             ParticipantStatus status,
             Boolean waiverAccepted,
             Map<String, Object> customFields,
@@ -48,7 +49,7 @@ public final class ParticipantDtos {
     }
 
     public record CheckInRequest(
-            String checkInCode,
+            @Size(max = 64) String checkInCode,
             Long participantId
     ) {
     }

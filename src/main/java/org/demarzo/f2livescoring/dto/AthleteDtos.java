@@ -2,6 +2,7 @@ package org.demarzo.f2livescoring.dto;
 
 import jakarta.validation.constraints.Email;
 import jakarta.validation.constraints.NotBlank;
+import jakarta.validation.constraints.Size;
 import org.demarzo.f2livescoring.model.Gender;
 
 import java.time.LocalDate;
@@ -13,16 +14,16 @@ public final class AthleteDtos {
     }
 
     public record AthleteRequest(
-            @NotBlank String name,
-            @NotBlank String surname,
-            @Email String email,
+            @NotBlank @Size(max = 120) String name,
+            @NotBlank @Size(max = 120) String surname,
+            @Email @Size(max = 200) String email,
             Gender gender,
             LocalDate dateOfBirth,
-            String boxClub,
-            String country,
+            @Size(max = 150) String boxClub,
+            @Size(max = 80) String country,
             String bio,
             Map<String, String> highlights,
-            String instagramHandle
+            @Size(max = 120) String instagramHandle
     ) {
     }
 

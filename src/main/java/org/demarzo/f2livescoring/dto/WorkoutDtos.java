@@ -6,6 +6,7 @@ import jakarta.validation.constraints.Digits;
 import jakarta.validation.constraints.Min;
 import jakarta.validation.constraints.NotBlank;
 import jakarta.validation.constraints.NotNull;
+import jakarta.validation.constraints.Size;
 import org.demarzo.f2livescoring.model.ScoreType;
 import org.demarzo.f2livescoring.model.Unit;
 import org.demarzo.f2livescoring.model.WorkoutBlockType;
@@ -22,35 +23,35 @@ public final class WorkoutDtos {
 
     public record WorkoutMovementRequest(
             Long movementId,
-            String movementName,
+            @Size(max = 150) String movementName,
             Integer orderIndex,
             @Min(0) Integer reps,
             @DecimalMin("0") @Digits(integer = 8, fraction = 2) BigDecimal volume,
             Unit unit,
-            String notes
+            @Size(max = 255) String notes
     ) {
     }
 
     public record WorkoutBlockRequest(
             Integer orderIndex,
-            String name,
+            @Size(max = 150) String name,
             @NotNull WorkoutBlockType blockType,
             @Min(0) Integer rounds,
             @Min(0) Long timeCapSeconds,
             @Min(0) Long intervalSeconds,
             Boolean scored,
-            String scoreLabel,
+            @Size(max = 50) String scoreLabel,
             ScoreType scoreType,
             @Min(0) Integer targetTotalReps,
             Boolean tiebreakEnabled,
-            String tiebreakLabel,
+            @Size(max = 150) String tiebreakLabel,
             @DecimalMin("0") @Digits(integer = 4, fraction = 2) BigDecimal pointsMultiplier,
             List<@Valid WorkoutMovementRequest> movements
     ) {
     }
 
     public record WorkoutRequest(
-            @NotBlank String name,
+            @NotBlank @Size(max = 200) String name,
             @NotNull @Min(1) Integer eventNumber,
             @NotNull Long divisionId,
             String description,
@@ -68,7 +69,7 @@ public final class WorkoutDtos {
 
     public record CloneWorkoutRequest(
             @NotNull Long targetDivisionId,
-            String newName,
+            @Size(max = 200) String newName,
             @Min(1) Integer newEventNumber
     ) {
     }
