@@ -205,6 +205,110 @@ class StompAndHeatSecurityTest {
     }
 
     @Test
+    void stompRejectsAntPatternSubscribeBypassesToPrivateJudgeNotes() throws Exception {
+        for (String pattern : new String[]{"/topic/judge-note?", "/topic/?udge-notes", "/topic/{x}", "/**", "/*/*"}) {
+            BlockingQueue<String> leaked = new LinkedBlockingQueue<>();
+            BlockingQueue<Throwable> errors = new LinkedBlockingQueue<>();
+
+            WebSocketStompClient client = new WebSocketStompClient(new StandardWebSocketClient());
+            client.setMessageConverter(new StringMessageConverter());
+            StompSession session = client.connectAsync(
+                    "ws://localhost:" + port + "/ws",
+                    new WebSocketHttpHeaders(),
+                    new StompHeaders(), // PUBLIC
+                    new StompSessionHandlerAdapter() {
+                        @Override
+                        public void handleException(StompSession s, StompCommand c, StompHeaders h, byte[] p, Throwable ex) {
+                            errors.offer(ex);
+                        }
+
+                        @Override
+                        public void handleTransportError(StompSession s, Throwable ex) {
+                            errors.offer(ex);
+                        }
+                    }
+            ).get(5, TimeUnit.SECONDS);
+
+            try {
+                session.subscribe(pattern, new StompFrameHandler() {
+                    @Override
+                    public Type getPayloadType(StompHeaders headers) {
+                        return String.class;
+                    }
+
+                    @Override
+                    public void handleFrame(StompHeaders headers, Object payload) {
+                        leaked.offer((String) payload);
+                    }
+                });
+
+                Throwable err = errors.poll(1500, TimeUnit.MILLISECONDS);
+                assertThat(err)
+                        .as("PUBLIC SUBSCRIBE to '%s' must be rejected with STOMP ERROR", pattern)
+                        .isNotNull();
+
+                mockMvc.perform(post("/api/v1/judge-notes")
+                                .header("X-API-Key", JUDGE_KEY)
+                                .contentType(MediaType.APPLICATION_JSON)
+                                .content("{\"message\":\"SECRET NOTE FOR " + pattern + "\"}"))
+                        .andExpect(status().isCreated());
+
+                assertThat(leaked.poll(300, TimeUnit.MILLISECONDS))
+                        .as("PUBLIC SUBSCRIBE to '%s' must not receive private judge-notes", pattern)
+                        .isNull();
+            } finally {
+                if (session.isConnected()) session.disconnect();
+            }
+        }
+    }
+
+    @Test
+    void stompRejectsDotDotTraversalSendToBrokerTopicEvenForAuthenticatedJudge() throws Exception {
+        BlockingQueue<String> receivedByListener = new LinkedBlockingQueue<>();
+        BlockingQueue<Throwable> judgeErrors = new LinkedBlockingQueue<>();
+
+        WebSocketStompClient listenerClient = new WebSocketStompClient(new StandardWebSocketClient());
+        listenerClient.setMessageConverter(new StringMessageConverter());
+        StompHeaders listenerHeaders = new StompHeaders();
+        listenerHeaders.add(ApiKeyService.HEADER_API_KEY, JUDGE_KEY);
+        StompSession listenerSession = listenerClient.connectAsync(
+                "ws://localhost:" + port + "/ws",
+                new WebSocketHttpHeaders(),
+                listenerHeaders,
+                new StompSessionHandlerAdapter() {}
+        ).get(5, TimeUnit.SECONDS);
+
+        listenerSession.subscribe("/topic/broadcast/../../app/judge-notes", new StompFrameHandler() {
+            @Override
+            public Type getPayloadType(StompHeaders headers) {
+                return String.class;
+            }
+
+            @Override
+            public void handleFrame(StompHeaders headers, Object payload) {
+                receivedByListener.offer((String) payload);
+            }
+        });
+        Thread.sleep(200);
+
+        StompSession judgeSession = connectJsonStomp(JUDGE_KEY, judgeErrors);
+        try {
+            judgeSession.send("/topic/broadcast/../../app/judge-notes",
+                    new JudgeNoteRequest(null, null, "Traversal spoof", false, "Judge", null));
+
+            Throwable err = judgeErrors.poll(1500, TimeUnit.MILLISECONDS);
+            assertThat(err)
+                    .as("SEND to '/topic/broadcast/../../app/judge-notes' must be rejected even for JUDGE")
+                    .isNotNull();
+            assertThat(receivedByListener.poll(300, TimeUnit.MILLISECONDS)).isNull();
+            assertThat(judgeNoteRepository.findAll()).isEmpty();
+        } finally {
+            if (listenerSession.isConnected()) listenerSession.disconnect();
+            if (judgeSession.isConnected()) judgeSession.disconnect();
+        }
+    }
+
+    @Test
     void stompJudgeNotesRejectBlankAndNullMessages() throws Exception {
         StompSession judgeSession = connectJsonStomp(JUDGE_KEY, new LinkedBlockingQueue<>());
         try {

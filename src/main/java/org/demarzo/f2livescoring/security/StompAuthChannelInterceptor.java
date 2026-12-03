@@ -11,6 +11,7 @@ import org.springframework.messaging.simp.stomp.StompHeaderAccessor;
 import org.springframework.messaging.support.ChannelInterceptor;
 import org.springframework.messaging.support.MessageHeaderAccessor;
 import org.springframework.stereotype.Component;
+import org.springframework.util.AntPathMatcher;
 
 import java.security.Principal;
 import java.util.ArrayDeque;
@@ -20,6 +21,9 @@ import java.util.Deque;
 @Component
 @RequiredArgsConstructor
 public class StompAuthChannelInterceptor implements ChannelInterceptor {
+
+    private static final String PRIVATE_JUDGE_NOTES_TOPIC = "/topic/judge-notes";
+    private static final AntPathMatcher ANT_PATH_MATCHER = new AntPathMatcher();
 
     private final ApiKeyService apiKeyService;
 
@@ -41,20 +45,26 @@ public class StompAuthChannelInterceptor implements ChannelInterceptor {
             accessor.setUser(new StompPrincipal(principal));
             log.debug("STOMP CONNECT authenticated as role={}, actor={}", principal.role(), principal.actor());
         } else if (StompCommand.SUBSCRIBE.equals(command)) {
-            String destination = normalizeDestination(accessor.getDestination());
-            if (destination != null && isRestrictedSubscription(destination)) {
-                requireRole(accessor.getUser(), Role.JUDGE, "Subscribing to judge-notes requires JUDGE role");
+            String raw = accessor.getDestination() != null ? accessor.getDestination().trim() : null;
+            String normalized = normalizeDestination(raw);
+            if (raw != null && isRestrictedSubscription(raw, normalized)) {
+                requireRole(accessor.getUser(), Role.JUDGE, "Subscribing to judge-notes or wildcard topics requires JUDGE role");
             }
         } else if (StompCommand.SEND.equals(command)) {
-            String destination = normalizeDestination(accessor.getDestination());
-            if (destination == null || !destination.startsWith("/app/")) {
-                rejectDirectBrokerSend(accessor.getUser(), destination);
+            String raw = accessor.getDestination() != null ? accessor.getDestination().trim() : null;
+            String normalized = normalizeDestination(raw);
+            if (raw == null
+                    || !raw.startsWith("/app/")
+                    || containsDotDotSegment(raw)
+                    || normalized == null
+                    || !normalized.startsWith("/app/")) {
+                rejectDirectBrokerSend(accessor.getUser(), raw);
             }
-            if (destination.endsWith("/timer") || destination.contains("/timer/")) {
+            if (normalized.endsWith("/timer") || normalized.contains("/timer/")) {
                 requireRole(accessor.getUser(), Role.HEAD_JUDGE, "Timer control requires HEAD_JUDGE role");
-            } else if (destination.startsWith("/app/heats/")
-                    || destination.equals("/app/judge-notes")
-                    || destination.startsWith("/app/judge-notes/")) {
+            } else if (normalized.startsWith("/app/heats/")
+                    || normalized.equals("/app/judge-notes")
+                    || normalized.startsWith("/app/judge-notes/")) {
                 requireRole(accessor.getUser(), Role.JUDGE, "Live judging requires JUDGE role");
             } else {
                 requireRole(accessor.getUser(), Role.JUDGE, "STOMP commands require JUDGE role");
@@ -64,14 +74,43 @@ public class StompAuthChannelInterceptor implements ChannelInterceptor {
         return message;
     }
 
-    private boolean isRestrictedSubscription(String normalizedDestination) {
-        if (normalizedDestination.equals("/topic/judge-notes")
-                || normalizedDestination.startsWith("/topic/judge-notes/")) {
+    private boolean isRestrictedSubscription(String rawDestination, String normalizedDestination) {
+        if (rawDestination.equals(PRIVATE_JUDGE_NOTES_TOPIC)
+                || rawDestination.startsWith(PRIVATE_JUDGE_NOTES_TOPIC + "/")) {
             return true;
         }
-        // Guard against wildcard subscriptions that could match private /topic/judge-notes
-        return normalizedDestination.startsWith("/topic/")
-                && (normalizedDestination.contains("*") || normalizedDestination.contains("?"));
+        if (normalizedDestination != null
+                && (normalizedDestination.equals(PRIVATE_JUDGE_NOTES_TOPIC)
+                || normalizedDestination.startsWith(PRIVATE_JUDGE_NOTES_TOPIC + "/"))) {
+            return true;
+        }
+        // DefaultSubscriptionRegistry evaluates raw destinations with AntPathMatcher (*, **, ?, {var})
+        if (containsAntWildcardOrTraversal(rawDestination)
+                || (normalizedDestination != null && containsAntWildcardOrTraversal(normalizedDestination))) {
+            return true;
+        }
+        return ANT_PATH_MATCHER.isPattern(rawDestination)
+                || ANT_PATH_MATCHER.match(rawDestination, PRIVATE_JUDGE_NOTES_TOPIC)
+                || (normalizedDestination != null
+                && (ANT_PATH_MATCHER.isPattern(normalizedDestination)
+                || ANT_PATH_MATCHER.match(normalizedDestination, PRIVATE_JUDGE_NOTES_TOPIC)));
+    }
+
+    private boolean containsAntWildcardOrTraversal(String destination) {
+        return destination.contains("*")
+                || destination.contains("?")
+                || destination.contains("{")
+                || destination.contains("}")
+                || containsDotDotSegment(destination);
+    }
+
+    private boolean containsDotDotSegment(String destination) {
+        for (String segment : destination.split("/")) {
+            if ("..".equals(segment)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private void rejectDirectBrokerSend(Principal user, String destination) {
@@ -92,10 +131,6 @@ public class StompAuthChannelInterceptor implements ChannelInterceptor {
         String trimmed = raw.trim();
         if (trimmed.isEmpty()) {
             return null;
-        }
-        int queryIdx = trimmed.indexOf('?');
-        if (queryIdx >= 0) {
-            trimmed = trimmed.substring(0, queryIdx);
         }
         String[] segments = trimmed.split("/");
         Deque<String> stack = new ArrayDeque<>();
