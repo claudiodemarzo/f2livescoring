@@ -5,6 +5,7 @@ import org.demarzo.f2livescoring.dto.EventConfigDtos.*;
 import org.demarzo.f2livescoring.exception.BadRequestException;
 import org.demarzo.f2livescoring.exception.ConflictException;
 import org.demarzo.f2livescoring.exception.ResourceNotFoundException;
+import org.demarzo.f2livescoring.model.CustomFieldType;
 import org.demarzo.f2livescoring.model.CustomRegistrationField;
 import org.demarzo.f2livescoring.model.EventConfig;
 import org.demarzo.f2livescoring.repository.CustomRegistrationFieldRepository;
@@ -155,11 +156,22 @@ public class EventConfigService {
     }
 
     private void applyField(CustomRegistrationField field, CustomFieldRequest req) {
+        List<String> sanitizedOptions = null;
+        if (req.options() != null) {
+            sanitizedOptions = req.options().stream()
+                    .map(o -> o != null ? o.trim() : "")
+                    .filter(o -> !o.isEmpty())
+                    .toList();
+        }
+        if (req.fieldType() == CustomFieldType.SELECT
+                && (sanitizedOptions == null || sanitizedOptions.isEmpty())) {
+            throw new BadRequestException("SELECT custom registration fields must define at least one non-blank option");
+        }
         field.setFieldKey(req.fieldKey().trim());
         field.setLabel(req.label().trim());
         field.setFieldType(req.fieldType());
         field.setRequired(Boolean.TRUE.equals(req.required()));
-        field.setOptionsJson(req.options() != null ? jsonHelper.toJson(req.options()) : null);
+        field.setOptionsJson(sanitizedOptions != null ? jsonHelper.toJson(sanitizedOptions) : null);
         field.setDisplayOrder(req.displayOrder() != null ? req.displayOrder() : 0);
         field.setActive(req.active() == null || req.active());
     }

@@ -26,9 +26,24 @@ public interface ParticipantRepository extends JpaRepository<Participant, Long> 
     @Query("select coalesce(max(p.bibNumber), 0) from Participant p where p.division.id = :divisionId")
     Integer findMaxBibNumberByDivisionId(@Param("divisionId") Long divisionId);
 
+    @Query("select p.division.id from Participant p where p.id = :id")
+    Optional<Long> findDivisionIdById(@Param("id") Long id);
+
     @Query("select distinct p from Participant p left join fetch p.members m left join fetch m.athlete where p.id = :id")
     Optional<Participant> findByIdWithMembers(@Param("id") Long id);
 
     @Query("select distinct p from Participant p left join fetch p.members m left join fetch m.athlete where p.division.id = :divisionId order by p.bibNumber asc, p.displayName asc")
     List<Participant> findAllByDivisionIdWithMembers(@Param("divisionId") Long divisionId);
+
+    @Query("""
+            select distinct p from Participant p
+            join fetch p.division
+            left join fetch p.members m
+            left join fetch m.athlete
+            where exists (
+                select 1 from ParticipantMember pm
+                where pm.participant = p and pm.athlete.id = :athleteId
+            )
+            """)
+    List<Participant> findAllByMemberAthleteIdWithDivisionAndMembers(@Param("athleteId") Long athleteId);
 }

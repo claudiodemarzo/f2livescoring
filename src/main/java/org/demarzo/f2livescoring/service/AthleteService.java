@@ -3,14 +3,19 @@ package org.demarzo.f2livescoring.service;
 import lombok.RequiredArgsConstructor;
 import org.demarzo.f2livescoring.dto.AthleteDtos.AthleteRequest;
 import org.demarzo.f2livescoring.dto.AthleteDtos.AthleteResponse;
+import org.demarzo.f2livescoring.exception.BadRequestException;
+import org.demarzo.f2livescoring.exception.ConflictException;
 import org.demarzo.f2livescoring.exception.ResourceNotFoundException;
 import org.demarzo.f2livescoring.model.Athlete;
+import org.demarzo.f2livescoring.model.Participant;
 import org.demarzo.f2livescoring.repository.AthleteRepository;
+import org.demarzo.f2livescoring.repository.ParticipantRepository;
 import org.demarzo.f2livescoring.security.AuthContext;
 import org.demarzo.f2livescoring.security.Role;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
+import java.time.LocalDate;
 import java.util.List;
 
 @Service
@@ -18,6 +23,7 @@ import java.util.List;
 public class AthleteService {
 
     private final AthleteRepository athleteRepository;
+    private final ParticipantRepository participantRepository;
     private final JsonHelper jsonHelper;
 
     @Transactional(readOnly = true)
@@ -59,6 +65,8 @@ public class AthleteService {
     @Transactional
     public AthleteResponse update(Long id, AthleteRequest req) {
         Athlete athlete = getEntity(id);
+        validateDateOfBirth(req.dateOfBirth());
+        validateEnrolledDivisionEligibility(athlete.getId(), req);
         applyRequest(athlete, req);
         return toResponse(athleteRepository.save(athlete));
     }
@@ -75,6 +83,7 @@ public class AthleteService {
     }
 
     private void applyRequest(Athlete athlete, AthleteRequest req) {
+        validateDateOfBirth(req.dateOfBirth());
         athlete.setName(req.name().trim());
         athlete.setSurname(req.surname().trim());
         athlete.setEmail(req.email() != null && !req.email().isBlank() ? req.email().trim() : null);
@@ -85,6 +94,38 @@ public class AthleteService {
         athlete.setBio(req.bio());
         athlete.setHighlightsJson(req.highlights() != null ? jsonHelper.toJson(req.highlights()) : null);
         athlete.setInstagramHandle(req.instagramHandle());
+    }
+
+    private void validateDateOfBirth(LocalDate dateOfBirth) {
+        if (dateOfBirth != null && dateOfBirth.isAfter(LocalDate.now())) {
+            throw new BadRequestException("dateOfBirth cannot be in the future");
+        }
+    }
+
+    private void validateEnrolledDivisionEligibility(Long athleteId, AthleteRequest req) {
+        List<Participant> enrolled = participantRepository.findAllByMemberAthleteIdWithDivisionAndMembers(athleteId);
+        if (enrolled.isEmpty()) {
+            return;
+        }
+        String updatedFullName = (req.name().trim() + " " + req.surname().trim()).trim();
+        for (Participant p : enrolled) {
+            List<DivisionEligibilityValidator.AthleteProfile> profiles = p.getMembers().stream()
+                    .map(m -> {
+                        Athlete member = m.getAthlete();
+                        if (member.getId().equals(athleteId)) {
+                            return new DivisionEligibilityValidator.AthleteProfile(
+                                    updatedFullName, req.gender(), req.dateOfBirth()
+                            );
+                        }
+                        return DivisionEligibilityValidator.AthleteProfile.from(member);
+                    })
+                    .toList();
+            DivisionEligibilityValidator.checkEligibility(p.getDivision(), profiles)
+                    .ifPresent(reason -> {
+                        throw new ConflictException("Athlete update violates enrolled division '"
+                                + p.getDivision().getName() + "': " + reason);
+                    });
+        }
     }
 
     public AthleteResponse toResponse(Athlete athlete) {
