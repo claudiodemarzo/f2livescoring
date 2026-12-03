@@ -1,8 +1,10 @@
 package org.demarzo.f2livescoring.repository;
 
+import jakarta.persistence.LockModeType;
 import org.demarzo.f2livescoring.model.Heat;
 import org.demarzo.f2livescoring.model.HeatStatus;
 import org.springframework.data.jpa.repository.JpaRepository;
+import org.springframework.data.jpa.repository.Lock;
 import org.springframework.data.jpa.repository.Query;
 import org.springframework.data.repository.query.Param;
 
@@ -15,6 +17,10 @@ public interface HeatRepository extends JpaRepository<Heat, Long> {
     List<Heat> findAllByArenaIdOrderByScheduledStartTimeAscHeatNumberAsc(Long arenaId);
     List<Heat> findAllByWorkoutDivisionIdOrderByScheduledStartTimeAscHeatNumberAsc(Long divisionId);
     List<Heat> findAllByStatusInOrderByScheduledStartTimeAscHeatNumberAsc(List<HeatStatus> statuses);
+
+    @Lock(LockModeType.PESSIMISTIC_WRITE)
+    @Query("select h from Heat h where h.id = :id")
+    Optional<Heat> findByIdForUpdate(@Param("id") Long id);
 
     @Query("""
         select distinct h from Heat h

@@ -13,17 +13,23 @@ import org.demarzo.f2livescoring.repository.*;
 import org.springframework.messaging.simp.SimpMessagingTemplate;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionSynchronization;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
+import org.springframework.transaction.support.TransactionTemplate;
 
 import java.math.BigDecimal;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.LocalDateTime;
 import java.util.*;
+import java.util.concurrent.locks.ReentrantLock;
 
 @Slf4j
 @Service
 @RequiredArgsConstructor
 public class HeatService {
+
+    private static final int LOCK_STRIPES = 256;
 
     private final HeatRepository heatRepository;
     private final HeatLaneRepository heatLaneRepository;
@@ -33,6 +39,20 @@ public class HeatService {
     private final JudgeRepository judgeRepository;
     private final LeaderboardService leaderboardService;
     private final SimpMessagingTemplate messagingTemplate;
+    private final TransactionTemplate transactionTemplate;
+    private final ReentrantLock[] heatLocks = createLockStripes();
+
+    private static ReentrantLock[] createLockStripes() {
+        ReentrantLock[] locks = new ReentrantLock[LOCK_STRIPES];
+        for (int i = 0; i < LOCK_STRIPES; i++) {
+            locks[i] = new ReentrantLock();
+        }
+        return locks;
+    }
+
+    private ReentrantLock lockForHeat(Long heatId) {
+        return heatLocks[Math.floorMod(heatId != null ? heatId : 0L, LOCK_STRIPES)];
+    }
 
     @Transactional(readOnly = true)
     public List<HeatResponse> findAll(Long workoutId, Long arenaId, Long divisionId) {
@@ -309,17 +329,37 @@ public class HeatService {
         return List.of(srcResp, tgtResp);
     }
 
-    @Transactional
     public HeatResponse controlTimer(Long heatId, String action, Integer countdownOverride) {
-        Heat heat = getDetailedEntity(heatId);
+        ReentrantLock lock = lockForHeat(heatId);
+        lock.lock();
+        try {
+            HeatResponse response = transactionTemplate.execute(status -> doControlTimer(heatId, action, countdownOverride));
+            if (response != null) {
+                broadcastHeatUpdate(response);
+            }
+            return response;
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    private HeatResponse doControlTimer(Long heatId, String action, Integer countdownOverride) {
+        Heat heat = heatRepository.findByIdForUpdate(heatId)
+                .orElseThrow(() -> new ResourceNotFoundException("Heat not found: " + heatId));
         Instant now = Instant.now();
         String normalized = action != null ? action.trim().toLowerCase(Locale.ROOT) : "";
 
         switch (normalized) {
             case "warmup" -> {
+                if (heat.getStatus() != HeatStatus.SCHEDULED && heat.getStatus() != HeatStatus.WARMUP) {
+                    throw new BadRequestException("Cannot transition heat to WARMUP from status " + heat.getStatus());
+                }
                 heat.setStatus(HeatStatus.WARMUP);
             }
             case "start" -> {
+                if (heat.getStatus() != HeatStatus.SCHEDULED && heat.getStatus() != HeatStatus.WARMUP) {
+                    throw new BadRequestException("Cannot start heat from status " + heat.getStatus());
+                }
                 int countdown = countdownOverride != null ? countdownOverride : heat.getCountdownSeconds();
                 heat.setCountdownSeconds(Math.max(0, countdown));
                 heat.setTimerStartedAt(now);
@@ -327,19 +367,30 @@ public class HeatService {
                 heat.setAccumulatedPausedMillis(0L);
                 heat.setTimerStoppedAt(null);
                 heat.setStatus(countdown > 0 ? HeatStatus.COUNTDOWN : HeatStatus.RUNNING);
-                for (HeatLane lane : heat.getLanes()) {
-                    if (lane.getParticipant() != null && lane.getLiveStatus() == LaneLiveStatus.WAITING) {
-                        lane.setLiveStatus(LaneLiveStatus.ACTIVE);
-                        lane.setLastUpdatedAt(now);
-                    }
-                }
+                activateOccupiedWaitingLanes(heat, now);
             }
             case "running" -> {
-                if (heat.getTimerStartedAt() == null) {
+                HeatStatus current = heat.getStatus();
+                if (current == HeatStatus.SCHEDULED || current == HeatStatus.WARMUP) {
                     heat.setCountdownSeconds(0);
                     heat.setTimerStartedAt(now);
+                    heat.setTimerPausedAt(null);
+                    heat.setAccumulatedPausedMillis(0L);
+                    heat.setTimerStoppedAt(null);
+                    heat.setStatus(HeatStatus.RUNNING);
+                    activateOccupiedWaitingLanes(heat, now);
+                } else if (current == HeatStatus.COUNTDOWN) {
+                    if (heat.computeElapsedMillis(now) < 0) {
+                        heat.setCountdownSeconds(0);
+                        heat.setTimerStartedAt(now);
+                        heat.setAccumulatedPausedMillis(0L);
+                    }
+                    heat.setTimerPausedAt(null);
+                    heat.setStatus(HeatStatus.RUNNING);
+                    activateOccupiedWaitingLanes(heat, now);
+                } else {
+                    throw new BadRequestException("Cannot transition heat to RUNNING from status " + current);
                 }
-                heat.setStatus(HeatStatus.RUNNING);
             }
             case "pause" -> {
                 if (heat.getStatus() != HeatStatus.RUNNING && heat.getStatus() != HeatStatus.COUNTDOWN) {
@@ -359,6 +410,11 @@ public class HeatService {
                 heat.setStatus(elapsed < 0 ? HeatStatus.COUNTDOWN : HeatStatus.RUNNING);
             }
             case "stop", "finish" -> {
+                if (heat.getStatus() != HeatStatus.RUNNING
+                        && heat.getStatus() != HeatStatus.COUNTDOWN
+                        && heat.getStatus() != HeatStatus.PAUSED) {
+                    throw new BadRequestException("Cannot stop heat in status " + heat.getStatus());
+                }
                 if (heat.getStatus() == HeatStatus.PAUSED && heat.getTimerPausedAt() != null) {
                     heat.setTimerStoppedAt(heat.getTimerPausedAt());
                 } else {
@@ -368,9 +424,18 @@ public class HeatService {
                 heat.setStatus(HeatStatus.FINISHED);
             }
             case "complete" -> {
-                if (heat.getTimerStoppedAt() == null) {
+                if (heat.getStatus() != HeatStatus.FINISHED
+                        && heat.getStatus() != HeatStatus.RUNNING
+                        && heat.getStatus() != HeatStatus.COUNTDOWN
+                        && heat.getStatus() != HeatStatus.PAUSED) {
+                    throw new BadRequestException("Cannot complete heat in status " + heat.getStatus());
+                }
+                if (heat.getStatus() == HeatStatus.PAUSED && heat.getTimerPausedAt() != null) {
+                    heat.setTimerStoppedAt(heat.getTimerPausedAt());
+                } else if (heat.getTimerStoppedAt() == null) {
                     heat.setTimerStoppedAt(now);
                 }
+                heat.setTimerPausedAt(null);
                 heat.setStatus(HeatStatus.COMPLETED);
             }
             case "reset" -> {
@@ -396,14 +461,30 @@ public class HeatService {
                     + ". Allowed: warmup, start, running, pause, resume, stop, complete, reset");
         }
 
-        Heat saved = heatRepository.save(heat);
-        HeatResponse response = toResponse(saved);
-        broadcastHeatUpdate(response);
-        return response;
+        heatRepository.saveAndFlush(heat);
+        return toResponse(getDetailedEntity(heatId));
+    }
+
+    private void activateOccupiedWaitingLanes(Heat heat, Instant now) {
+        for (HeatLane lane : heat.getLanes()) {
+            if (lane.getParticipant() != null && lane.getLiveStatus() == LaneLiveStatus.WAITING) {
+                lane.setLiveStatus(LaneLiveStatus.ACTIVE);
+                lane.setLastUpdatedAt(now);
+            }
+        }
     }
 
     public void broadcastHeatUpdate(HeatResponse response) {
-        messagingTemplate.convertAndSend("/topic/heats/" + response.id(), response);
+        if (TransactionSynchronizationManager.isActualTransactionActive()) {
+            TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+                @Override
+                public void afterCommit() {
+                    messagingTemplate.convertAndSend("/topic/heats/" + response.id(), response);
+                }
+            });
+        } else {
+            messagingTemplate.convertAndSend("/topic/heats/" + response.id(), response);
+        }
     }
 
     public Heat getEntity(Long id) {
