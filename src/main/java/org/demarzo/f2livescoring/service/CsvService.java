@@ -316,10 +316,27 @@ public class CsvService {
         List<Heat> heats;
         if (workoutId != null) {
             heats = heatRepository.findAllByWorkoutIdOrderByHeatNumberAsc(workoutId);
+            if (arenaId != null) {
+                heats = heats.stream()
+                        .filter(h -> h.getArena().getId().equals(arenaId))
+                        .toList();
+            }
         } else if (arenaId != null) {
             heats = heatRepository.findAllByArenaIdOrderByScheduledStartTimeAscHeatNumberAsc(arenaId);
         } else {
             heats = heatRepository.findAllByOrderByScheduledStartTimeAscHeatNumberAsc();
+        }
+
+        boolean isStaff = AuthContext.current().atLeast(Role.JUDGE);
+        if (!isStaff) {
+            Instant now = Instant.now();
+            heats = heats.stream()
+                    .filter(h -> {
+                        Workout w = h.getWorkout();
+                        return w.getStatus() == WorkoutStatus.PUBLISHED
+                                && (w.getReleaseAt() == null || !w.getReleaseAt().isAfter(now));
+                    })
+                    .toList();
         }
 
         StringBuilder sb = new StringBuilder();
