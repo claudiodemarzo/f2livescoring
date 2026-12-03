@@ -21,7 +21,6 @@ import java.security.SecureRandom;
 import java.time.Instant;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
-import java.time.Period;
 import java.time.format.DateTimeParseException;
 import java.util.*;
 
@@ -161,8 +160,13 @@ public class ParticipantService {
         if (bibNumber == null) {
             Integer maxBib = participantRepository.findMaxBibNumberByDivisionId(division.getId());
             bibNumber = (maxBib != null ? maxBib : 0) + 1;
-        } else if (participantRepository.existsByDivisionIdAndBibNumber(division.getId(), bibNumber)) {
-            throw new ConflictException("Bib number " + bibNumber + " is already assigned in division '" + division.getName() + "'");
+        } else {
+            if (bibNumber < 1) {
+                throw new BadRequestException("bibNumber must be at least 1");
+            }
+            if (participantRepository.existsByDivisionIdAndBibNumber(division.getId(), bibNumber)) {
+                throw new ConflictException("Bib number " + bibNumber + " is already assigned in division '" + division.getName() + "'");
+            }
         }
         participant.setBibNumber(bibNumber);
 
@@ -198,9 +202,30 @@ public class ParticipantService {
 
     @Transactional
     public ParticipantResponse update(Long id, UpdateParticipantRequest req) {
-        Participant participant = getEntityWithMembers(id);
+        if (req.bibNumber() != null && req.bibNumber() < 1) {
+            throw new BadRequestException("bibNumber must be at least 1");
+        }
 
-        if (req.divisionId() != null && !req.divisionId().equals(participant.getDivision().getId())) {
+        Long currentDivisionId = participantRepository.findDivisionIdById(id)
+                .orElseThrow(() -> new ResourceNotFoundException("Participant not found: " + id));
+        Long targetDivisionId = req.divisionId() != null ? req.divisionId() : currentDivisionId;
+
+        // Lock Division FIRST, then Participant (strict acyclic lock hierarchy: Division -> Participant -> Score)
+        Division targetDivision = divisionRepository.findByIdForUpdate(targetDivisionId)
+                .orElseThrow(() -> new ResourceNotFoundException("Division not found: " + targetDivisionId));
+        Participant participant = participantRepository.findByIdForUpdate(id)
+                .orElseThrow(() -> new ResourceNotFoundException("Participant not found: " + id));
+
+        if (req.divisionId() == null && !participant.getDivision().getId().equals(targetDivisionId)) {
+            throw new ConflictException("Participant division changed concurrently; please retry");
+        }
+
+        boolean movingDivision = !targetDivision.getId().equals(participant.getDivision().getId());
+        ParticipantStatus effectiveStatus = req.status() != null ? req.status() : participant.getStatus();
+        boolean occupiesTargetCapacity = CAPACITY_STATUSES.contains(effectiveStatus);
+        boolean alreadyOccupiedTargetCapacity = !movingDivision && CAPACITY_STATUSES.contains(participant.getStatus());
+
+        if (movingDivision) {
             if (scoreRepository.existsByParticipantId(participant.getId())) {
                 throw new ConflictException("Cannot move participant " + participant.getId()
                         + " to another division because recorded scores already exist");
@@ -209,23 +234,59 @@ public class ParticipantService {
                 throw new ConflictException("Cannot move participant " + participant.getId()
                         + " to another division because heat lane assignments already exist");
             }
-            Division newDivision = divisionRepository.findByIdForUpdate(req.divisionId())
-                    .orElseThrow(() -> new ResourceNotFoundException("Division not found: " + req.divisionId()));
-            for (ParticipantMember m : participant.getMembers()) {
-                if (participantMemberRepository.existsByAthleteIdAndParticipantDivisionId(m.getAthlete().getId(), newDivision.getId())) {
-                    throw new ConflictException("Athlete " + m.getAthlete().getId() + " is already registered in division '" + newDivision.getName() + "'");
+
+            List<Athlete> athletes = participant.getMembers().stream()
+                    .map(ParticipantMember::getAthlete)
+                    .toList();
+            if (athletes.isEmpty()) {
+                if (targetDivision.getTeamSize() > 1
+                        || targetDivision.getGenderRule() != GenderRule.ANY
+                        || targetDivision.getMinAge() != null
+                        || targetDivision.getMaxAge() != null) {
+                    throw new BadRequestException("Participant lacks athlete member records required by division '"
+                            + targetDivision.getName() + "'");
                 }
+            } else {
+                if (athletes.size() != targetDivision.getTeamSize()) {
+                    throw new BadRequestException("Division '" + targetDivision.getName() + "' requires exactly "
+                            + targetDivision.getTeamSize() + " member(s), got " + athletes.size());
+                }
+                for (Athlete a : athletes) {
+                    if (participantMemberRepository.existsByAthleteIdAndParticipantDivisionId(a.getId(), targetDivision.getId())) {
+                        throw new ConflictException("Athlete " + a.getId() + " is already registered in division '" + targetDivision.getName() + "'");
+                    }
+                }
+                validateDivisionEligibility(targetDivision, athletes);
             }
-            participant.setDivision(newDivision);
+
+            Integer effectiveBib = req.bibNumber() != null ? req.bibNumber() : participant.getBibNumber();
+            if (effectiveBib != null && participantRepository.existsByDivisionIdAndBibNumberAndIdNot(
+                    targetDivision.getId(), effectiveBib, participant.getId())) {
+                throw new ConflictException("Bib number " + effectiveBib + " is already assigned in division '"
+                        + targetDivision.getName() + "'");
+            }
+        }
+
+        if (occupiesTargetCapacity && !alreadyOccupiedTargetCapacity && targetDivision.getMaxParticipants() != null) {
+            long currentCount = participantRepository.countByDivisionIdAndStatusIn(targetDivision.getId(), CAPACITY_STATUSES);
+            if (currentCount >= targetDivision.getMaxParticipants()) {
+                throw new ConflictException("Division '" + targetDivision.getName()
+                        + "' has reached maximum capacity of " + targetDivision.getMaxParticipants());
+            }
+        }
+
+        if (movingDivision) {
+            participant.setDivision(targetDivision);
+            participant.setCutAfterEventNumber(null);
         }
         if (req.displayName() != null && !req.displayName().isBlank()) {
             participant.setDisplayName(req.displayName().trim());
         }
         if (req.bibNumber() != null) {
-            if (participantRepository.existsByDivisionIdAndBibNumberAndIdNot(
-                    participant.getDivision().getId(), req.bibNumber(), participant.getId())) {
+            if (!movingDivision && participantRepository.existsByDivisionIdAndBibNumberAndIdNot(
+                    targetDivision.getId(), req.bibNumber(), participant.getId())) {
                 throw new ConflictException("Bib number " + req.bibNumber() + " is already assigned in division '"
-                        + participant.getDivision().getName() + "'");
+                        + targetDivision.getName() + "'");
             }
             participant.setBibNumber(req.bibNumber());
         }
@@ -252,19 +313,25 @@ public class ParticipantService {
             participant.setCutAfterEventNumber(req.cutAfterEventNumber() <= 0 ? null : req.cutAfterEventNumber());
         }
 
-        return toResponse(participantRepository.save(participant), true);
+        return toResponse(participantRepository.saveAndFlush(participant), true);
     }
 
     @Transactional
     public ParticipantResponse checkIn(CheckInRequest req) {
+        boolean hasCode = req.checkInCode() != null && !req.checkInCode().isBlank();
+        boolean hasId = req.participantId() != null;
+        if (!hasCode && !hasId) {
+            throw new BadRequestException("Either checkInCode or participantId must be provided");
+        }
         Participant participant;
-        if (req.checkInCode() != null && !req.checkInCode().isBlank()) {
+        if (hasCode) {
             participant = participantRepository.findByCheckInCodeIgnoreCase(req.checkInCode().trim())
                     .orElseThrow(() -> new ResourceNotFoundException("Participant not found for check-in code: " + req.checkInCode()));
-        } else if (req.participantId() != null) {
-            participant = getEntityWithMembers(req.participantId());
+            if (hasId && !participant.getId().equals(req.participantId())) {
+                throw new BadRequestException("checkInCode does not match participantId " + req.participantId());
+            }
         } else {
-            throw new BadRequestException("Either checkInCode or participantId must be provided");
+            participant = getEntityWithMembers(req.participantId());
         }
 
         if (participant.getStatus() != ParticipantStatus.APPROVED) {
@@ -420,41 +487,13 @@ public class ParticipantService {
     }
 
     private void validateDivisionEligibility(Division division, List<Athlete> athletes) {
-        GenderRule rule = division.getGenderRule();
-        if (rule == GenderRule.MALE) {
-            boolean invalid = athletes.stream().anyMatch(a -> a.getGender() != Gender.MALE);
-            if (invalid) {
-                throw new BadRequestException("Division '" + division.getName() + "' is restricted to MALE athletes");
-            }
-        } else if (rule == GenderRule.FEMALE) {
-            boolean invalid = athletes.stream().anyMatch(a -> a.getGender() != Gender.FEMALE);
-            if (invalid) {
-                throw new BadRequestException("Division '" + division.getName() + "' is restricted to FEMALE athletes");
-            }
-        } else if (rule == GenderRule.MIXED && athletes.size() >= 2) {
-            boolean anyNull = athletes.stream().anyMatch(a -> a.getGender() == null);
-            boolean hasMale = athletes.stream().anyMatch(a -> a.getGender() == Gender.MALE);
-            boolean hasFemale = athletes.stream().anyMatch(a -> a.getGender() == Gender.FEMALE);
-            if (anyNull || !(hasMale && hasFemale)) {
-                throw new BadRequestException("Division '" + division.getName() + "' requires MIXED gender team composition");
-            }
-        }
-
-        if (division.getMinAge() != null || division.getMaxAge() != null) {
-            LocalDate today = LocalDate.now();
-            for (Athlete a : athletes) {
-                if (a.getDateOfBirth() == null) {
-                    throw new BadRequestException("Athlete " + a.getFullName() + " must provide dateOfBirth for age-restricted division '" + division.getName() + "'");
-                }
-                int age = Period.between(a.getDateOfBirth(), today).getYears();
-                if (division.getMinAge() != null && age < division.getMinAge()) {
-                    throw new BadRequestException("Athlete " + a.getFullName() + " does not meet minimum age " + division.getMinAge());
-                }
-                if (division.getMaxAge() != null && age > division.getMaxAge()) {
-                    throw new BadRequestException("Athlete " + a.getFullName() + " exceeds maximum age " + division.getMaxAge());
-                }
-            }
-        }
+        List<DivisionEligibilityValidator.AthleteProfile> profiles = athletes.stream()
+                .map(DivisionEligibilityValidator.AthleteProfile::from)
+                .toList();
+        DivisionEligibilityValidator.checkEligibility(division, profiles)
+                .ifPresent(reason -> {
+                    throw new BadRequestException(reason);
+                });
     }
 
     private String generateUniqueCheckInCode() {

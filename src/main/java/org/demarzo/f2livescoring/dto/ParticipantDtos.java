@@ -1,6 +1,7 @@
 package org.demarzo.f2livescoring.dto;
 
 import jakarta.validation.Valid;
+import jakarta.validation.constraints.Min;
 import jakarta.validation.constraints.NotNull;
 import jakarta.validation.constraints.Size;
 import org.demarzo.f2livescoring.model.HeatStatus;
@@ -26,7 +27,7 @@ public final class ParticipantDtos {
     public record RegisterParticipantRequest(
             @NotNull Long divisionId,
             @Size(max = 200) String displayName,
-            Integer bibNumber,
+            @Min(1) Integer bibNumber,
             @Size(max = 150) String boxClub,
             @Size(max = 80) String country,
             Boolean waiverAccepted,
@@ -38,7 +39,7 @@ public final class ParticipantDtos {
     public record UpdateParticipantRequest(
             Long divisionId,
             @Size(max = 200) String displayName,
-            Integer bibNumber,
+            @Min(1) Integer bibNumber,
             @Size(max = 150) String boxClub,
             @Size(max = 80) String country,
             ParticipantStatus status,
