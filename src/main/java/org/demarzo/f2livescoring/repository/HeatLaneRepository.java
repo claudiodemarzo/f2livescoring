@@ -1,13 +1,22 @@
 package org.demarzo.f2livescoring.repository;
 
+import jakarta.persistence.LockModeType;
 import org.demarzo.f2livescoring.model.HeatLane;
 import org.springframework.data.jpa.repository.JpaRepository;
+import org.springframework.data.jpa.repository.Lock;
+import org.springframework.data.jpa.repository.Query;
+import org.springframework.data.repository.query.Param;
 
 import java.util.List;
 import java.util.Optional;
 
 public interface HeatLaneRepository extends JpaRepository<HeatLane, Long> {
     Optional<HeatLane> findByHeatIdAndLaneNumber(Long heatId, int laneNumber);
+
+    @Lock(LockModeType.PESSIMISTIC_WRITE)
+    @Query("select l from HeatLane l where l.heat.id = :heatId and l.laneNumber = :laneNumber")
+    Optional<HeatLane> findByHeatIdAndLaneNumberForUpdate(@Param("heatId") Long heatId, @Param("laneNumber") int laneNumber);
+
     List<HeatLane> findAllByParticipantIdOrderByHeatScheduledStartTimeAsc(Long participantId);
     List<HeatLane> findAllByJudgeIdOrderByHeatScheduledStartTimeAsc(Long judgeId);
     List<HeatLane> findAllByHeatIdOrderByLaneNumberAsc(Long heatId);

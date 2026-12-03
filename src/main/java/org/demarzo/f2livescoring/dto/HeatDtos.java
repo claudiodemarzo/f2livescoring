@@ -1,5 +1,6 @@
 package org.demarzo.f2livescoring.dto;
 
+import jakarta.validation.constraints.DecimalMin;
 import jakarta.validation.constraints.Min;
 import jakarta.validation.constraints.NotNull;
 import org.demarzo.f2livescoring.model.HeatStatus;
@@ -72,16 +73,16 @@ public final class HeatDtos {
 
     public record LiveLaneUpdateRequest(
             LaneLiveStatus liveStatus,
-            Integer currentBlockIndex,
-            Integer currentRound,
-            Integer currentMovementIndex,
-            Integer currentReps,
+            @Min(0) Integer currentBlockIndex,
+            @Min(1) Integer currentRound,
+            @Min(0) Integer currentMovementIndex,
+            @Min(0) Integer currentReps,
             Integer repDelta,
             Integer noRepDelta,
-            Integer noRepCount,
-            BigDecimal currentWeight,
-            BigDecimal tiebreakSeconds,
-            BigDecimal finishTimeSeconds,
+            @Min(0) Integer noRepCount,
+            @DecimalMin("0.0") BigDecimal currentWeight,
+            @DecimalMin("0.0") BigDecimal tiebreakSeconds,
+            @DecimalMin("0.0") BigDecimal finishTimeSeconds,
             String judgeCode
     ) {
     }

@@ -122,7 +122,7 @@ public class HeatController {
     public ResponseEntity<HeatResponse> updateLaneLive(
             @PathVariable Long heatId,
             @PathVariable int laneNumber,
-            @RequestBody LiveLaneUpdateRequest request
+            @Valid @RequestBody LiveLaneUpdateRequest request
     ) {
         return ResponseEntity.ok(liveJudgingService.updateLaneLive(heatId, laneNumber, request));
     }
