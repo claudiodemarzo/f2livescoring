@@ -31,4 +31,17 @@ public interface HeatLaneRepository extends JpaRepository<HeatLane, Long> {
           and (l.participant is not null or l.judge is not null)
         """)
     boolean existsOccupiedLaneAbove(@Param("arenaId") Long arenaId, @Param("maxLaneNumber") int maxLaneNumber);
+
+    @Query("""
+        select count(l) > 0 from HeatLane l
+        where l.heat.workout.id = :workoutId
+          and l.participant.id = :participantId
+          and not (l.heat.id = :excludeHeatId and l.laneNumber = :excludeLaneNumber)
+        """)
+    boolean existsOtherLaneWithParticipantInWorkout(
+            @Param("workoutId") Long workoutId,
+            @Param("participantId") Long participantId,
+            @Param("excludeHeatId") Long excludeHeatId,
+            @Param("excludeLaneNumber") int excludeLaneNumber
+    );
 }

@@ -357,6 +357,48 @@ public class HeatService {
     @Transactional
     public HeatResponse assignLane(Long heatId, int laneNumber, AssignLaneRequest req) {
         Heat heat = getDetailedEntity(heatId);
+
+        if (heat.getStatus() != HeatStatus.SCHEDULED && heat.getStatus() != HeatStatus.WARMUP) {
+            throw new ConflictException("Cannot modify lane assignments for heat in status " + heat.getStatus());
+        }
+
+        int maxLanes = heat.getArena().getLaneCount();
+        if (laneNumber < 1 || laneNumber > maxLanes) {
+            throw new BadRequestException("Lane number " + laneNumber + " is out of bounds for arena '"
+                    + heat.getArena().getName() + "' (valid: 1.." + maxLanes + ")");
+        }
+
+        Participant participant = null;
+        if (req.participantId() != null) {
+            participant = participantRepository.findById(req.participantId())
+                    .orElseThrow(() -> new ResourceNotFoundException("Participant not found: " + req.participantId()));
+            if (!participant.getDivision().getId().equals(heat.getWorkout().getDivision().getId())) {
+                throw new BadRequestException("Participant division does not match heat workout division");
+            }
+            if (heatLaneRepository.existsOtherLaneWithParticipantInWorkout(
+                    heat.getWorkout().getId(), participant.getId(), heat.getId(), laneNumber)) {
+                throw new ConflictException("Participant " + participant.getId()
+                        + " is already assigned to another lane in workout " + heat.getWorkout().getId());
+            }
+        }
+
+        Judge judge = null;
+        if (req.judgeId() != null) {
+            judge = judgeRepository.findById(req.judgeId())
+                    .orElseThrow(() -> new ResourceNotFoundException("Judge not found: " + req.judgeId()));
+            if (!judge.isActive()) {
+                throw new BadRequestException("Cannot assign inactive judge: " + judge.getId());
+            }
+            Long judgeId = judge.getId();
+            boolean duplicateJudgeInHeat = heat.getLanes().stream()
+                    .anyMatch(l -> l.getLaneNumber() != laneNumber
+                            && l.getJudge() != null
+                            && l.getJudge().getId().equals(judgeId));
+            if (duplicateJudgeInHeat) {
+                throw new ConflictException("Judge " + judgeId + " is already assigned to another lane in heat " + heatId);
+            }
+        }
+
         HeatLane lane = heat.getLanes().stream()
                 .filter(l -> l.getLaneNumber() == laneNumber)
                 .findFirst()
@@ -368,26 +410,10 @@ public class HeatService {
                     return nl;
                 });
 
-        if (req.participantId() != null) {
-            Participant participant = participantRepository.findById(req.participantId())
-                    .orElseThrow(() -> new ResourceNotFoundException("Participant not found: " + req.participantId()));
-            if (!participant.getDivision().getId().equals(heat.getWorkout().getDivision().getId())) {
-                throw new BadRequestException("Participant division does not match heat workout division");
-            }
-            lane.setParticipant(participant);
-        } else {
-            lane.setParticipant(null);
-        }
+        lane.setParticipant(participant);
+        lane.setJudge(judge);
 
-        if (req.judgeId() != null) {
-            Judge judge = judgeRepository.findById(req.judgeId())
-                    .orElseThrow(() -> new ResourceNotFoundException("Judge not found: " + req.judgeId()));
-            lane.setJudge(judge);
-        } else {
-            lane.setJudge(null);
-        }
-
-        Heat saved = heatRepository.save(heat);
+        Heat saved = heatRepository.saveAndFlush(heat);
         HeatResponse response = toResponse(saved);
         broadcastHeatUpdate(response);
         return response;
@@ -400,12 +426,27 @@ public class HeatService {
         HeatLane target = heatLaneRepository.findByHeatIdAndLaneNumber(req.targetHeatId(), req.targetLaneNumber())
                 .orElseThrow(() -> new ResourceNotFoundException("Target lane not found: heat=" + req.targetHeatId() + ", lane=" + req.targetLaneNumber()));
 
+        Heat sourceHeat = source.getHeat();
+        Heat targetHeat = target.getHeat();
+        if (!sourceHeat.getWorkout().getId().equals(targetHeat.getWorkout().getId())) {
+            throw new BadRequestException("Cannot swap lanes across different workouts");
+        }
+        if (!sourceHeat.getWorkout().getDivision().getId().equals(targetHeat.getWorkout().getDivision().getId())) {
+            throw new BadRequestException("Cannot swap lanes across different divisions");
+        }
+        if (sourceHeat.getStatus() != HeatStatus.SCHEDULED && sourceHeat.getStatus() != HeatStatus.WARMUP) {
+            throw new ConflictException("Cannot swap lanes while source heat is in status " + sourceHeat.getStatus());
+        }
+        if (targetHeat.getStatus() != HeatStatus.SCHEDULED && targetHeat.getStatus() != HeatStatus.WARMUP) {
+            throw new ConflictException("Cannot swap lanes while target heat is in status " + targetHeat.getStatus());
+        }
+
         Participant tempParticipant = source.getParticipant();
         source.setParticipant(target.getParticipant());
         target.setParticipant(tempParticipant);
 
-        heatLaneRepository.save(source);
-        heatLaneRepository.save(target);
+        heatLaneRepository.saveAndFlush(source);
+        heatLaneRepository.saveAndFlush(target);
 
         HeatResponse srcResp = toResponse(getDetailedEntity(req.sourceHeatId()));
         broadcastHeatUpdate(srcResp);
