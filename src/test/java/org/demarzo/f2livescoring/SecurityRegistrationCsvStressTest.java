@@ -1024,15 +1024,28 @@ class SecurityRegistrationCsvStressTest {
     void stompDoubleSlashDestinationMustNotBypassAuth() throws Exception {
         long heatId = seedMinimalHeatForWs();
         BlockingQueue<Throwable> errors = new LinkedBlockingQueue<>();
-        StompSession publicSession = connectStomp(null, errors);
 
-        // Double-slash bypasses startsWith("/app/judge-notes") and startsWith("/app/heats/")
-        publicSession.send("/app//judge-notes", new JudgeNoteRequest(null, null, "Double slash bypass", false, "Anon", null));
-        publicSession.send("/app//heats/" + heatId + "/lanes/1/update",
-                new LiveLaneUpdateRequest(LaneLiveStatus.ACTIVE, 0, 1, 0, 777, null, null, null, null, null, null, null));
-        Thread.sleep(500);
-        if (publicSession.isConnected()) {
-            publicSession.disconnect();
+        // Use an independent STOMP session per forbidden SEND so server-side disconnect on the first
+        // blocked frame cannot race the second SEND on a shared session.
+        StompSession judgeNotesSession = connectStomp(null, errors);
+        try {
+            judgeNotesSession.send("/app//judge-notes", new JudgeNoteRequest(null, null, "Double slash bypass", false, "Anon", null));
+        } finally {
+            Thread.sleep(250);
+            if (judgeNotesSession.isConnected()) {
+                judgeNotesSession.disconnect();
+            }
+        }
+
+        StompSession laneUpdateSession = connectStomp(null, errors);
+        try {
+            laneUpdateSession.send("/app//heats/" + heatId + "/lanes/1/update",
+                    new LiveLaneUpdateRequest(LaneLiveStatus.ACTIVE, 0, 1, 0, 777, null, null, null, null, null, null, null));
+        } finally {
+            Thread.sleep(250);
+            if (laneUpdateSession.isConnected()) {
+                laneUpdateSession.disconnect();
+            }
         }
 
         assertThat(judgeNoteRepository.findAll())
