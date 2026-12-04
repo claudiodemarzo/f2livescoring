@@ -50,7 +50,7 @@ public class JudgeService {
         }
         Judge judge = new Judge();
         applyRequest(judge, req, code);
-        return toResponse(judgeRepository.save(judge));
+        return toResponse(judgeRepository.saveAndFlush(judge));
     }
 
     @Transactional
@@ -65,7 +65,7 @@ public class JudgeService {
                     throw new ConflictException("Judge code already exists: " + code);
                 });
         applyRequest(judge, req, code);
-        return toResponse(judgeRepository.save(judge));
+        return toResponse(judgeRepository.saveAndFlush(judge));
     }
 
     @Transactional

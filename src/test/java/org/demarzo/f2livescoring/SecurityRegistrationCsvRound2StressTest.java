@@ -9,8 +9,10 @@ import org.demarzo.f2livescoring.model.GenderRule;
 import org.demarzo.f2livescoring.model.LaneLiveStatus;
 import org.demarzo.f2livescoring.model.Participant;
 import org.demarzo.f2livescoring.model.ParticipantStatus;
+import org.demarzo.f2livescoring.repository.ArenaRepository;
 import org.demarzo.f2livescoring.repository.DivisionRepository;
 import org.demarzo.f2livescoring.repository.JudgeNoteRepository;
+import org.demarzo.f2livescoring.repository.JudgeRepository;
 import org.demarzo.f2livescoring.repository.ParticipantRepository;
 import org.demarzo.f2livescoring.security.ApiKeyService;
 import org.demarzo.f2livescoring.security.AuthContext;
@@ -87,7 +89,13 @@ class SecurityRegistrationCsvRound2StressTest {
     private F2Properties f2Properties;
 
     @Autowired
+    private ArenaRepository arenaRepository;
+
+    @Autowired
     private DivisionRepository divisionRepository;
+
+    @Autowired
+    private JudgeRepository judgeRepository;
 
     @Autowired
     private ParticipantRepository participantRepository;
@@ -1292,6 +1300,136 @@ class SecurityRegistrationCsvRound2StressTest {
 
         assertThat(violations)
                 .as("Concurrent case-variant division creation violated case-insensitive uniqueness: %s", violations)
+                .isEmpty();
+    }
+
+    @Test
+    @DisplayName("R2-BUG-10c [HIGH - Concurrency / Schema Parity]: Concurrent POST /api/v1/arenas with case-variant names must not insert duplicate arenas")
+    void concurrentCaseVariantArenaCreationMustNotInsertDuplicateArenas() throws Exception {
+        int waves = 5;
+        HttpClient client = HttpClient.newBuilder().build();
+        List<String> violations = new ArrayList<>();
+
+        for (int wave = 0; wave < waves; wave++) {
+            String base = "CaseRaceArena" + wave;
+            String[] variants = {
+                    base,
+                    base.toLowerCase(Locale.ROOT),
+                    base.toUpperCase(Locale.ROOT),
+                    "cAseRaceArena" + wave,
+                    "caSeRaceArena" + wave,
+                    "casERaceArena" + wave,
+                    "caseRAceArena" + wave,
+                    "caseRaCeArena" + wave
+            };
+            ExecutorService exec = Executors.newFixedThreadPool(variants.length);
+            CountDownLatch ready = new CountDownLatch(variants.length);
+            CountDownLatch go = new CountDownLatch(1);
+            List<Future<Integer>> statuses = new ArrayList<>();
+
+            for (String name : variants) {
+                statuses.add(exec.submit(() -> {
+                    ready.countDown();
+                    go.await(5, TimeUnit.SECONDS);
+                    HttpRequest req = HttpRequest.newBuilder()
+                            .uri(URI.create("http://localhost:" + port + "/api/v1/arenas"))
+                            .header("X-API-Key", ADMIN_KEY)
+                            .header("Content-Type", "application/json")
+                            .POST(HttpRequest.BodyPublishers.ofString("{\"name\":\"" + name + "\",\"laneCount\":6}"))
+                            .build();
+                    return client.send(req, HttpResponse.BodyHandlers.ofString()).statusCode();
+                }));
+            }
+
+            assertThat(ready.await(5, TimeUnit.SECONDS)).isTrue();
+            go.countDown();
+
+            List<Integer> returnedCodes = new ArrayList<>();
+            for (Future<Integer> f : statuses) {
+                returnedCodes.add(f.get(15, TimeUnit.SECONDS));
+            }
+            exec.shutdownNow();
+
+            List<String> matching = arenaRepository.findAll().stream()
+                    .map(a -> a.getName())
+                    .filter(n -> n.equalsIgnoreCase(base))
+                    .toList();
+            if (matching.size() != 1 || returnedCodes.stream().anyMatch(c -> c != 201 && c != 409)) {
+                violations.add("wave " + wave + ": persisted=" + matching + ", statuses=" + returnedCodes);
+            }
+            assertThat(arenaRepository.findByNameIgnoreCase(base)).isPresent();
+        }
+
+        assertThat(violations)
+                .as("Concurrent case-variant arena creation violated case-insensitive uniqueness: %s", violations)
+                .isEmpty();
+    }
+
+    @Test
+    @DisplayName("R2-BUG-10d [HIGH - Concurrency / Schema Parity]: Concurrent POST /api/v1/judges with case-variant codes must not insert duplicate judges")
+    void concurrentCaseVariantJudgeCreationMustNotInsertDuplicateJudges() throws Exception {
+        int waves = 5;
+        HttpClient client = HttpClient.newBuilder().build();
+        List<String> violations = new ArrayList<>();
+
+        for (int wave = 0; wave < waves; wave++) {
+            String base = "JdgRace-" + wave;
+            String[] variants = {
+                    base,
+                    base.toLowerCase(Locale.ROOT),
+                    base.toUpperCase(Locale.ROOT),
+                    "jDgRace-" + wave,
+                    "jdGRace-" + wave,
+                    "jdgRAce-" + wave,
+                    "jdgRaCe-" + wave,
+                    "JDGraCE-" + wave
+            };
+            ExecutorService exec = Executors.newFixedThreadPool(variants.length);
+            CountDownLatch ready = new CountDownLatch(variants.length);
+            CountDownLatch go = new CountDownLatch(1);
+            List<Future<Integer>> statuses = new ArrayList<>();
+
+            for (int i = 0; i < variants.length; i++) {
+                final int idx = i;
+                final String code = variants[i];
+                statuses.add(exec.submit(() -> {
+                    ready.countDown();
+                    go.await(5, TimeUnit.SECONDS);
+                    HttpRequest req = HttpRequest.newBuilder()
+                            .uri(URI.create("http://localhost:" + port + "/api/v1/judges"))
+                            .header("X-API-Key", HEAD_JUDGE_KEY)
+                            .header("Content-Type", "application/json")
+                            .POST(HttpRequest.BodyPublishers.ofString(
+                                    "{\"name\":\"Judge" + idx + "\",\"surname\":\"Race\",\"code\":\"" + code + "\"}"))
+                            .build();
+                    return client.send(req, HttpResponse.BodyHandlers.ofString()).statusCode();
+                }));
+            }
+
+            assertThat(ready.await(5, TimeUnit.SECONDS)).isTrue();
+            go.countDown();
+
+            List<Integer> returnedCodes = new ArrayList<>();
+            for (Future<Integer> f : statuses) {
+                returnedCodes.add(f.get(15, TimeUnit.SECONDS));
+            }
+            exec.shutdownNow();
+
+            List<String> matching = judgeRepository.findAll().stream()
+                    .map(j -> j.getCode())
+                    .filter(c -> c.equalsIgnoreCase(base))
+                    .toList();
+            if (matching.size() != 1 || returnedCodes.stream().anyMatch(c -> c != 201 && c != 409)) {
+                violations.add("wave " + wave + ": persisted=" + matching + ", statuses=" + returnedCodes);
+            }
+            assertThat(judgeRepository.findByCodeIgnoreCase(base)).isPresent();
+            mockMvc.perform(get("/api/v1/judges/by-code/{code}", base.toLowerCase(Locale.ROOT))
+                            .header("X-API-Key", JUDGE_KEY))
+                    .andExpect(status().isOk());
+        }
+
+        assertThat(violations)
+                .as("Concurrent case-variant judge creation violated case-insensitive uniqueness: %s", violations)
                 .isEmpty();
     }
 

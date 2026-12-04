@@ -41,7 +41,7 @@ public class ArenaService {
         }
         Arena arena = new Arena();
         applyRequest(arena, req);
-        return toResponse(arenaRepository.save(arena));
+        return toResponse(arenaRepository.saveAndFlush(arena));
     }
 
     @Transactional
@@ -60,7 +60,7 @@ public class ArenaService {
                     + " because existing heats have occupied lanes beyond lane " + newLaneCount);
         }
         applyRequest(arena, req);
-        return toResponse(arenaRepository.save(arena));
+        return toResponse(arenaRepository.saveAndFlush(arena));
     }
 
     @Transactional
