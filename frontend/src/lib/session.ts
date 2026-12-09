@@ -10,9 +10,11 @@ export interface SessionConfig {
   canJudge: boolean;
   canHeadJudge: boolean;
   canAdmin: boolean;
+  offlineOnly?: boolean;
 }
 
 const SESSION_KEY = 'f2.terminal.session';
+const VALID_ROLES: ReadonlySet<Role> = new Set(['PUBLIC', 'JUDGE', 'HEAD_JUDGE', 'ADMIN']);
 
 export function normalizeServerUrl(url: string): string {
   const trimmed = url.trim();
@@ -24,18 +26,27 @@ export function loadSession(): SessionConfig | null {
   try {
     const raw = localStorage.getItem(SESSION_KEY);
     if (!raw) return null;
-    const parsed = JSON.parse(raw) as Partial<SessionConfig>;
-    if (!parsed.role) return null;
+    const parsed: unknown = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+    const obj = parsed as Record<string, unknown>;
+
+    if (typeof obj.role !== 'string' || !VALID_ROLES.has(obj.role as Role)) return null;
+    if (obj.serverUrl !== undefined && typeof obj.serverUrl !== 'string') return null;
+    if (obj.apiKey !== undefined && typeof obj.apiKey !== 'string') return null;
+    if (obj.judgeCode !== undefined && typeof obj.judgeCode !== 'string') return null;
+    if (obj.judgeName !== undefined && typeof obj.judgeName !== 'string') return null;
+
     return {
-      serverUrl: normalizeServerUrl(parsed.serverUrl ?? ''),
-      apiKey: parsed.apiKey ?? '',
-      judgeCode: parsed.judgeCode ?? '',
-      judgeName: parsed.judgeName ?? '',
-      role: parsed.role,
-      securityEnabled: parsed.securityEnabled ?? true,
-      canJudge: parsed.canJudge ?? false,
-      canHeadJudge: parsed.canHeadJudge ?? false,
-      canAdmin: parsed.canAdmin ?? false,
+      serverUrl: normalizeServerUrl(typeof obj.serverUrl === 'string' ? obj.serverUrl : ''),
+      apiKey: typeof obj.apiKey === 'string' ? obj.apiKey : '',
+      judgeCode: typeof obj.judgeCode === 'string' ? obj.judgeCode : '',
+      judgeName: typeof obj.judgeName === 'string' ? obj.judgeName : '',
+      role: obj.role as Role,
+      securityEnabled: typeof obj.securityEnabled === 'boolean' ? obj.securityEnabled : true,
+      canJudge: typeof obj.canJudge === 'boolean' ? obj.canJudge : false,
+      canHeadJudge: typeof obj.canHeadJudge === 'boolean' ? obj.canHeadJudge : false,
+      canAdmin: typeof obj.canAdmin === 'boolean' ? obj.canAdmin : false,
+      ...(obj.offlineOnly === true ? { offlineOnly: true } : {}),
     };
   } catch {
     return null;

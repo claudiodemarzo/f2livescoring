@@ -28,14 +28,37 @@ export function loadPreferences(): TerminalPreferences {
   try {
     const raw = localStorage.getItem(PREFS_KEY);
     if (!raw) return { ...DEFAULT_PREFS };
-    const parsed = JSON.parse(raw) as Partial<TerminalPreferences>;
+    const parsed: unknown = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return { ...DEFAULT_PREFS };
+    }
+    const obj = parsed as Record<string, unknown>;
+    const rawLock = obj.laneLock;
+    let laneLock: LaneLockConfig | null = null;
+    if (rawLock && typeof rawLock === 'object' && !Array.isArray(rawLock)) {
+      const lockObj = rawLock as Record<string, unknown>;
+      if (
+        typeof lockObj.arenaId === 'number' &&
+        Number.isFinite(lockObj.arenaId) &&
+        typeof lockObj.laneNumber === 'number' &&
+        Number.isInteger(lockObj.laneNumber) &&
+        lockObj.laneNumber >= 1 &&
+        typeof lockObj.arenaName === 'string'
+      ) {
+        laneLock = {
+          arenaId: lockObj.arenaId,
+          arenaName: lockObj.arenaName,
+          laneNumber: lockObj.laneNumber,
+        };
+      }
+    }
     return {
-      leftHanded: Boolean(parsed.leftHanded),
-      hapticsEnabled: parsed.hapticsEnabled ?? true,
-      audioEnabled: Boolean(parsed.audioEnabled),
-      wakeLockEnabled: parsed.wakeLockEnabled ?? true,
-      trackNoReps: Boolean(parsed.trackNoReps),
-      laneLock: parsed.laneLock && typeof parsed.laneLock.arenaId === 'number' ? parsed.laneLock : null,
+      leftHanded: typeof obj.leftHanded === 'boolean' ? obj.leftHanded : false,
+      hapticsEnabled: typeof obj.hapticsEnabled === 'boolean' ? obj.hapticsEnabled : true,
+      audioEnabled: typeof obj.audioEnabled === 'boolean' ? obj.audioEnabled : false,
+      wakeLockEnabled: typeof obj.wakeLockEnabled === 'boolean' ? obj.wakeLockEnabled : true,
+      trackNoReps: typeof obj.trackNoReps === 'boolean' ? obj.trackNoReps : false,
+      laneLock,
     };
   } catch {
     return { ...DEFAULT_PREFS };
@@ -167,9 +190,17 @@ export class ScreenWakeLockController {
   }
 
   private async request(): Promise<boolean> {
-    if (typeof navigator === 'undefined' || !('wakeLock' in navigator)) return false;
+    if (!this.active || typeof navigator === 'undefined' || !('wakeLock' in navigator)) return false;
     try {
-      this.sentinel = await navigator.wakeLock.request('screen');
+      const acquired = await navigator.wakeLock.request('screen');
+      if (!this.active) {
+        acquired.release().catch(() => {});
+        return false;
+      }
+      if (this.sentinel && this.sentinel !== acquired) {
+        this.sentinel.release().catch(() => {});
+      }
+      this.sentinel = acquired;
       return true;
     } catch {
       return false;
