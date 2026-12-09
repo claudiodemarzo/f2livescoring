@@ -1,5 +1,11 @@
 import { describe, expect, it } from 'vitest';
-import { applyRepDelta, computeGuidedSnapshot, type LaneLiveCursor } from './workoutEngine';
+import {
+  applyRepDelta,
+  computeGuidedSnapshot,
+  reduceLaneCursor,
+  type LaneLiveCursor,
+  type LiveCursorHistoryState,
+} from './workoutEngine';
 import type { WorkoutResponse } from '../types/api';
 
 const AMRAP_WORKOUT: WorkoutResponse = {
@@ -126,5 +132,35 @@ describe('workoutEngine', () => {
     expect(step.nextCursor.currentReps).toBe(9);
     expect(step.nextCursor.currentMovementIndex).toBe(0);
     expect(step.movementAdvanced).toBe(false);
+  });
+
+  it('accumulates rapid same-frame rep bursts and unwinds cleanly with undo (E2E-4)', () => {
+    let state: LiveCursorHistoryState = { cursor: baseCursor({ currentReps: 0 }), undoStack: [] };
+    for (let i = 0; i < 7; i++) {
+      state = reduceLaneCursor(state, {
+        type: 'REP_DELTA',
+        workout: AMRAP_WORKOUT,
+        delta: 1,
+        guidedEnabled: true,
+      }).state;
+    }
+    expect(state.cursor.currentReps).toBe(7);
+    expect(state.cursor.currentMovementIndex).toBe(1); // 5 Pull-ups complete -> Push-ups
+    expect(state.undoStack).toHaveLength(7);
+
+    // Burst +5 on top of 7 -> 12
+    state = reduceLaneCursor(state, {
+      type: 'REP_DELTA',
+      workout: AMRAP_WORKOUT,
+      delta: 5,
+      guidedEnabled: true,
+    }).state;
+    expect(state.cursor.currentReps).toBe(12);
+
+    // Rapid double undo unwinds 12 -> 7 -> 6
+    state = reduceLaneCursor(state, { type: 'UNDO' }).state;
+    expect(state.cursor.currentReps).toBe(7);
+    state = reduceLaneCursor(state, { type: 'UNDO' }).state;
+    expect(state.cursor.currentReps).toBe(6);
   });
 });

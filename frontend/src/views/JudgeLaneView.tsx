@@ -14,10 +14,11 @@ import {
   type LocalFallbackTimer,
 } from '../lib/timerEngine';
 import {
-  applyRepDelta,
   computeGuidedSnapshot,
   formatMovementLine,
+  reduceLaneCursor,
   type LaneLiveCursor,
+  type LiveCursorAction,
 } from '../lib/workoutEngine';
 import type { HeatLaneResponse, HeatResponse, WorkoutResponse } from '../types/api';
 import { NativeDialog } from '../components/NativeDialog';
@@ -88,6 +89,15 @@ export function JudgeLaneView({
   const lastCountdownSecRef = useRef<number | null>(null);
   const capChimedRef = useRef(false);
 
+  // Synchronous cursor & undo refs so rapid same-frame bursts never lose reps (E2E-4)
+  const prevPropCursorRef = useRef<LaneLiveCursor>(cursor);
+  const cursorRef = useRef<LaneLiveCursor>(cursor);
+  const undoStackRef = useRef<LaneLiveCursor[]>(undoStack);
+  if (prevPropCursorRef.current !== cursor) {
+    prevPropCursorRef.current = cursor;
+    cursorRef.current = cursor;
+  }
+
   // Sync weight input when switching lanes, blocks, or resetting heat
   useEffect(() => {
     if (cursor.currentWeight != null) {
@@ -103,6 +113,7 @@ export function JudgeLaneView({
     capChimedRef.current = false;
     lastCountdownSecRef.current = null;
     if (isHeatScheduled && !localFallbackTimer) {
+      undoStackRef.current = [];
       setUndoStack([]);
     }
   }, [heat.id, heat.timer.timerStartedAt, isHeatScheduled, cursor.currentBlockIndex, localFallbackTimer]);
@@ -169,8 +180,17 @@ export function JudgeLaneView({
   const judgingUnlocked = serverAllowsJudging || localAllowsJudging;
   const finishBlockedByCountdown = projected.isCountdown && !localAllowsJudging;
 
-  function pushUndo(prev: LaneLiveCursor) {
-    setUndoStack((s) => [...s.slice(-39), prev]);
+  function dispatchAction(action: LiveCursorAction) {
+    const result = reduceLaneCursor(
+      { cursor: cursorRef.current, undoStack: undoStackRef.current },
+      action
+    );
+    if (!result.changed) return result;
+    cursorRef.current = result.state.cursor;
+    undoStackRef.current = result.state.undoStack;
+    setUndoStack(result.state.undoStack);
+    onUpdateCursor(result.state.cursor, serverAllowsJudging);
+    return result;
   }
 
   function flash(kind: 'rep' | 'norep') {
@@ -180,14 +200,12 @@ export function JudgeLaneView({
 
   function handleRepDelta(delta: number) {
     if (!judgingUnlocked) return;
-    pushUndo(cursor);
-    const res = applyRepDelta(workout, cursor, delta, guidedEnabled);
-    onUpdateCursor(res.nextCursor, serverAllowsJudging);
-
-    if (res.reachedTarget) {
+    const result = dispatchAction({ type: 'REP_DELTA', workout, delta, guidedEnabled });
+    const res = result.step;
+    if (res?.reachedTarget) {
       triggerHaptic('finish', prefs.hapticsEnabled);
       playAudioCue('movement', prefs.audioEnabled);
-    } else if (res.movementAdvanced || res.roundAdvanced) {
+    } else if (res?.movementAdvanced || res?.roundAdvanced) {
       triggerHaptic('milestone', prefs.hapticsEnabled);
       playAudioCue('movement', prefs.audioEnabled);
     } else {
@@ -198,80 +216,40 @@ export function JudgeLaneView({
 
   function handleNoRep() {
     if (!judgingUnlocked) return;
-    pushUndo(cursor);
-    const next: LaneLiveCursor = {
-      ...cursor,
-      liveStatus: cursor.liveStatus === 'WAITING' ? 'ACTIVE' : cursor.liveStatus,
-      noRepCount: cursor.noRepCount + 1,
-    };
-    onUpdateCursor(next, serverAllowsJudging);
+    dispatchAction({ type: 'NO_REP' });
     triggerHaptic('norep', prefs.hapticsEnabled);
     flash('norep');
   }
 
   function handleUndo() {
-    if (undoStack.length === 0) return;
-    const prev = undoStack[undoStack.length - 1];
-    setUndoStack((s) => s.slice(0, -1));
-    onUpdateCursor(prev, serverAllowsJudging);
+    const result = dispatchAction({ type: 'UNDO' });
+    if (!result.changed) return;
     triggerHaptic('rep', prefs.hapticsEnabled);
   }
 
   function handleTiebreak() {
     if (!judgingUnlocked || finishBlockedByCountdown) return;
-    pushUndo(cursor);
     const sec = elapsedMsToSeconds(projected.elapsedMs);
-    onUpdateCursor(
-      {
-        ...cursor,
-        liveStatus: cursor.liveStatus === 'WAITING' ? 'ACTIVE' : cursor.liveStatus,
-        lastTiebreakSeconds: sec,
-      },
-      serverAllowsJudging
-    );
+    dispatchAction({ type: 'TIEBREAK', seconds: sec });
     triggerHaptic('milestone', prefs.hapticsEnabled);
   }
 
   function handleFinish() {
     if (!judgingUnlocked || finishBlockedByCountdown) return;
-    pushUndo(cursor);
     const sec = elapsedMsToSeconds(projected.elapsedMs);
-    onUpdateCursor(
-      {
-        ...cursor,
-        liveStatus: 'FINISHED',
-        finishTimeSeconds: sec,
-      },
-      serverAllowsJudging
-    );
+    dispatchAction({ type: 'FINISH', seconds: sec });
     triggerHaptic('finish', prefs.hapticsEnabled);
   }
 
   function handleCap() {
     if (!judgingUnlocked) return;
-    pushUndo(cursor);
-    onUpdateCursor(
-      {
-        ...cursor,
-        liveStatus: 'CAPPED',
-        finishTimeSeconds: null,
-      },
-      serverAllowsJudging
-    );
+    dispatchAction({ type: 'CAP' });
     triggerHaptic('finish', prefs.hapticsEnabled);
   }
 
   function handleStatusChange(liveStatus: LaneLiveCursor['liveStatus']) {
     if (!judgingUnlocked) return;
-    pushUndo(cursor);
-    onUpdateCursor(
-      {
-        ...cursor,
-        liveStatus,
-        finishTimeSeconds: liveStatus === 'FINISHED' ? cursor.finishTimeSeconds : null,
-      },
-      serverAllowsJudging
-    );
+    dispatchAction({ type: 'SET_STATUS', liveStatus });
   }
 
   function handleWeightBump(delta: number) {
@@ -284,17 +262,7 @@ export function JudgeLaneView({
     if (!judgingUnlocked) return;
     const w = Number(weightInput);
     if (!Number.isFinite(w) || w < 0) return;
-    pushUndo(cursor);
-    const best = cursor.currentWeight != null ? Math.max(cursor.currentWeight, w) : w;
-    onUpdateCursor(
-      {
-        ...cursor,
-        liveStatus: cursor.liveStatus === 'WAITING' ? 'ACTIVE' : cursor.liveStatus,
-        currentWeight: best,
-        currentReps: cursor.currentReps + 1,
-      },
-      serverAllowsJudging
-    );
+    dispatchAction({ type: 'GOOD_LIFT', weight: w });
     triggerHaptic('milestone', prefs.hapticsEnabled);
     flash('rep');
   }
@@ -542,16 +510,15 @@ export function JudgeLaneView({
                   key={b.id}
                   type="button"
                   onClick={() => {
-                    pushUndo(cursor);
-                    onUpdateCursor(
-                      {
-                        ...cursor,
+                    dispatchAction({
+                      type: 'REPLACE_CURSOR',
+                      nextCursor: {
+                        ...cursorRef.current,
                         currentBlockIndex: idx,
                         currentRound: 1,
                         currentMovementIndex: 0,
                       },
-                      serverAllowsJudging
-                    );
+                    });
                   }}
                   class={`btn-tactile font-tabular h-9 rounded-md border px-3 text-xs font-bold ${
                     idx === cursor.currentBlockIndex
@@ -711,13 +678,7 @@ export function JudgeLaneView({
                     <div class="mt-1 flex items-center justify-center gap-1">
                       <button
                         type="button"
-                        onClick={() => {
-                          pushUndo(cursor);
-                          onUpdateCursor(
-                            { ...cursor, currentRound: Math.max(1, cursor.currentRound - 1) },
-                            serverAllowsJudging
-                          );
-                        }}
+                        onClick={() => dispatchAction({ type: 'SET_ROUND', delta: -1 })}
                         class="pad-key font-tabular h-8 w-8 rounded-sm border border-[var(--border-strong)] bg-[var(--bg-surface)] font-bold"
                       >
                         -
@@ -725,13 +686,7 @@ export function JudgeLaneView({
                       <span class="font-tabular w-6 text-xs font-bold">{cursor.currentRound}</span>
                       <button
                         type="button"
-                        onClick={() => {
-                          pushUndo(cursor);
-                          onUpdateCursor(
-                            { ...cursor, currentRound: cursor.currentRound + 1 },
-                            serverAllowsJudging
-                          );
-                        }}
+                        onClick={() => dispatchAction({ type: 'SET_ROUND', delta: 1 })}
                         class="pad-key font-tabular h-8 w-8 rounded-sm border border-[var(--border-strong)] bg-[var(--bg-surface)] font-bold"
                       >
                         +
@@ -746,16 +701,13 @@ export function JudgeLaneView({
                     <div class="mt-1 flex items-center justify-center gap-1">
                       <button
                         type="button"
-                        onClick={() => {
-                          pushUndo(cursor);
-                          onUpdateCursor(
-                            {
-                              ...cursor,
-                              currentMovementIndex: Math.max(0, cursor.currentMovementIndex - 1),
-                            },
-                            serverAllowsJudging
-                          );
-                        }}
+                        onClick={() =>
+                          dispatchAction({
+                            type: 'SET_MOVEMENT',
+                            delta: -1,
+                            maxMovementIndex: Math.max(0, guided.movements.length - 1),
+                          })
+                        }
                         class="pad-key font-tabular h-8 w-8 rounded-sm border border-[var(--border-strong)] bg-[var(--bg-surface)] font-bold"
                       >
                         -
@@ -765,13 +717,13 @@ export function JudgeLaneView({
                       </span>
                       <button
                         type="button"
-                        onClick={() => {
-                          pushUndo(cursor);
-                          onUpdateCursor(
-                            { ...cursor, currentMovementIndex: cursor.currentMovementIndex + 1 },
-                            serverAllowsJudging
-                          );
-                        }}
+                        onClick={() =>
+                          dispatchAction({
+                            type: 'SET_MOVEMENT',
+                            delta: 1,
+                            maxMovementIndex: Math.max(0, guided.movements.length - 1),
+                          })
+                        }
                         class="pad-key font-tabular h-8 w-8 rounded-sm border border-[var(--border-strong)] bg-[var(--bg-surface)] font-bold"
                       >
                         +

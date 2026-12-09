@@ -286,3 +286,172 @@ export function formatMovementLine(m: WorkoutMovementResponse): string {
   }
   return parts.join(' ');
 }
+
+export interface LiveCursorHistoryState {
+  cursor: LaneLiveCursor;
+  undoStack: LaneLiveCursor[];
+}
+
+export type LiveCursorAction =
+  | { type: 'REP_DELTA'; workout: WorkoutResponse | null | undefined; delta: number; guidedEnabled: boolean }
+  | { type: 'NO_REP' }
+  | { type: 'GOOD_LIFT'; weight: number }
+  | { type: 'TIEBREAK'; seconds: number }
+  | { type: 'FINISH'; seconds: number }
+  | { type: 'CAP' }
+  | { type: 'SET_STATUS'; liveStatus: LaneLiveCursor['liveStatus'] }
+  | { type: 'SET_ROUND'; delta: number }
+  | { type: 'SET_MOVEMENT'; delta: number; maxMovementIndex: number }
+  | { type: 'REPLACE_CURSOR'; nextCursor: LaneLiveCursor }
+  | { type: 'UNDO' };
+
+export interface LiveCursorReduceResult {
+  state: LiveCursorHistoryState;
+  step?: RepStepResult;
+  changed: boolean;
+}
+
+const MAX_UNDO_HISTORY = 40;
+
+/**
+ * Pure synchronous state reducer for live lane judging actions.
+ * Used with mutable refs in JudgeLaneView so rapid same-frame bursts never drop taps.
+ */
+export function reduceLaneCursor(
+  state: LiveCursorHistoryState,
+  action: LiveCursorAction
+): LiveCursorReduceResult {
+  const { cursor, undoStack } = state;
+
+  if (action.type === 'UNDO') {
+    if (undoStack.length === 0) return { state, changed: false };
+    const prev = undoStack[undoStack.length - 1];
+    return {
+      state: {
+        cursor: prev,
+        undoStack: undoStack.slice(0, -1),
+      },
+      changed: true,
+    };
+  }
+
+  const nextUndo = [...undoStack.slice(-(MAX_UNDO_HISTORY - 1)), cursor];
+
+  switch (action.type) {
+    case 'REP_DELTA': {
+      const step = applyRepDelta(action.workout, cursor, action.delta, action.guidedEnabled);
+      return {
+        state: { cursor: step.nextCursor, undoStack: nextUndo },
+        step,
+        changed: true,
+      };
+    }
+    case 'NO_REP':
+      return {
+        state: {
+          cursor: {
+            ...cursor,
+            liveStatus: cursor.liveStatus === 'WAITING' ? 'ACTIVE' : cursor.liveStatus,
+            noRepCount: cursor.noRepCount + 1,
+          },
+          undoStack: nextUndo,
+        },
+        changed: true,
+      };
+    case 'GOOD_LIFT': {
+      const best = cursor.currentWeight != null ? Math.max(cursor.currentWeight, action.weight) : action.weight;
+      return {
+        state: {
+          cursor: {
+            ...cursor,
+            liveStatus: cursor.liveStatus === 'WAITING' ? 'ACTIVE' : cursor.liveStatus,
+            currentWeight: best,
+            currentReps: cursor.currentReps + 1,
+          },
+          undoStack: nextUndo,
+        },
+        changed: true,
+      };
+    }
+    case 'TIEBREAK':
+      return {
+        state: {
+          cursor: {
+            ...cursor,
+            liveStatus: cursor.liveStatus === 'WAITING' ? 'ACTIVE' : cursor.liveStatus,
+            lastTiebreakSeconds: action.seconds,
+          },
+          undoStack: nextUndo,
+        },
+        changed: true,
+      };
+    case 'FINISH':
+      return {
+        state: {
+          cursor: {
+            ...cursor,
+            liveStatus: 'FINISHED',
+            finishTimeSeconds: action.seconds,
+          },
+          undoStack: nextUndo,
+        },
+        changed: true,
+      };
+    case 'CAP':
+      return {
+        state: {
+          cursor: {
+            ...cursor,
+            liveStatus: 'CAPPED',
+            finishTimeSeconds: null,
+          },
+          undoStack: nextUndo,
+        },
+        changed: true,
+      };
+    case 'SET_STATUS':
+      return {
+        state: {
+          cursor: {
+            ...cursor,
+            liveStatus: action.liveStatus,
+            finishTimeSeconds: action.liveStatus === 'FINISHED' ? cursor.finishTimeSeconds : null,
+          },
+          undoStack: nextUndo,
+        },
+        changed: true,
+      };
+    case 'SET_ROUND':
+      return {
+        state: {
+          cursor: {
+            ...cursor,
+            currentRound: Math.max(1, cursor.currentRound + action.delta),
+          },
+          undoStack: nextUndo,
+        },
+        changed: true,
+      };
+    case 'SET_MOVEMENT': {
+      const maxIdx = Math.max(0, action.maxMovementIndex);
+      return {
+        state: {
+          cursor: {
+            ...cursor,
+            currentMovementIndex: Math.max(0, Math.min(maxIdx, cursor.currentMovementIndex + action.delta)),
+          },
+          undoStack: nextUndo,
+        },
+        changed: true,
+      };
+    }
+    case 'REPLACE_CURSOR':
+      return {
+        state: {
+          cursor: action.nextCursor,
+          undoStack: nextUndo,
+        },
+        changed: true,
+      };
+  }
+}
