@@ -1,0 +1,893 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'preact/hooks';
+import { JudgeNotesDrawer, SettingsDrawer, SyncQueueDrawer } from './components/Drawers';
+import { NativeDialog } from './components/NativeDialog';
+import { TopBar } from './components/TopBar';
+import { ApiError, F2ApiClient } from './lib/api';
+import { loadPreferences, savePreferences, type LaneLockConfig, type TerminalPreferences } from './lib/fieldTools';
+import { detectInitialLocale, saveLocale, t, type Locale } from './lib/i18n';
+import { kvGet, kvSet } from './lib/idb';
+import { clearSession, loadSession, saveSession, type SessionConfig } from './lib/session';
+import { F2StompManager, type WsConnectionState } from './lib/stompClient';
+import {
+  buildBackupExportJson,
+  enqueueJudgeNote,
+  enqueueLiveUpdate,
+  flushOutbox,
+  listOutbox,
+  loadCachedBundle,
+  loadLocalReceipts,
+  markOutboxItemPending,
+  removeOutboxItem,
+  saveCachedBundle,
+  updateQueuedScorePinAndRetry,
+  type LocalReceiptRecord,
+  type OutboxItem,
+} from './lib/syncEngine';
+import {
+  applyEventBrandColor,
+  applyThemePreference,
+  getStoredThemePreference,
+  toggleQuickTheme,
+  type ThemePreference,
+} from './lib/theme';
+import { computeClockOffsetMs, type LocalFallbackTimer } from './lib/timerEngine';
+import type { LaneLiveCursor } from './lib/workoutEngine';
+import type {
+  ArenaResponse,
+  EventConfigResponse,
+  HeatLaneResponse,
+  HeatResponse,
+  JudgeNoteResponse,
+  JudgeResponse,
+  LiveLaneUpdateRequest,
+  WorkoutResponse,
+} from './types/api';
+import { HeadJudgeView } from './views/HeadJudgeView';
+import { HeatsView } from './views/HeatsView';
+import { JudgeLaneView } from './views/JudgeLaneView';
+import { LoginView } from './views/LoginView';
+import { ScorecardView } from './views/ScorecardView';
+
+type Route =
+  | { name: 'login' }
+  | { name: 'heats' }
+  | { name: 'lane'; heatId: number; laneNumber: number }
+  | { name: 'scorecard'; heatId: number; laneNumber: number }
+  | { name: 'head'; heatId: number };
+
+function parseRoute(pathname: string): Route {
+  const laneMatch = /^\/lane\/(\d+)\/(\d+)$/.exec(pathname);
+  if (laneMatch) {
+    return { name: 'lane', heatId: Number(laneMatch[1]), laneNumber: Number(laneMatch[2]) };
+  }
+  const scoreMatch = /^\/scorecard\/(\d+)\/(\d+)$/.exec(pathname);
+  if (scoreMatch) {
+    return { name: 'scorecard', heatId: Number(scoreMatch[1]), laneNumber: Number(scoreMatch[2]) };
+  }
+  const headMatch = /^\/head\/(\d+)$/.exec(pathname);
+  if (headMatch) {
+    return { name: 'head', heatId: Number(headMatch[1]) };
+  }
+  if (pathname === '/login') return { name: 'login' };
+  return { name: 'heats' };
+}
+
+function routeToPath(route: Route): string {
+  switch (route.name) {
+    case 'login':
+      return '/login';
+    case 'heats':
+      return '/heats';
+    case 'lane':
+      return `/lane/${route.heatId}/${route.laneNumber}`;
+    case 'scorecard':
+      return `/scorecard/${route.heatId}/${route.laneNumber}`;
+    case 'head':
+      return `/head/${route.heatId}`;
+  }
+}
+
+function laneToCursor(lane: HeatLaneResponse): LaneLiveCursor {
+  return {
+    liveStatus: lane.liveStatus,
+    currentBlockIndex: lane.currentBlockIndex,
+    currentRound: lane.currentRound,
+    currentMovementIndex: lane.currentMovementIndex,
+    currentReps: lane.currentReps,
+    noRepCount: lane.noRepCount,
+    currentWeight: lane.currentWeight,
+    lastTiebreakSeconds: lane.lastTiebreakSeconds,
+    finishTimeSeconds: lane.finishTimeSeconds,
+  };
+}
+
+interface BeforeInstallPromptEvent extends Event {
+  prompt(): Promise<void>;
+  userChoice: Promise<{ outcome: 'accepted' | 'dismissed' }>;
+}
+
+export function App() {
+  const [locale, setLocaleState] = useState<Locale>(() => detectInitialLocale());
+  const [themePref, setThemePrefState] = useState<ThemePreference>(() => getStoredThemePreference());
+  const [prefs, setPrefs] = useState<TerminalPreferences>(() => loadPreferences());
+  const [session, setSession] = useState<SessionConfig | null>(() => loadSession());
+  const [route, setRoute] = useState<Route>(() => {
+    const existing = loadSession();
+    const parsed = parseRoute(window.location.pathname);
+    return existing ? parsed : { name: 'login' };
+  });
+
+  // Cached domain state
+  const [eventConfig, setEventConfig] = useState<EventConfigResponse | null>(null);
+  const [arenas, setArenas] = useState<ArenaResponse[]>([]);
+  const [workouts, setWorkouts] = useState<WorkoutResponse[]>([]);
+  const [heats, setHeats] = useState<HeatResponse[]>([]);
+  const [judges, setJudges] = useState<JudgeResponse[]>([]);
+  const [judgeNotes, setJudgeNotes] = useState<JudgeNoteResponse[]>([]);
+  const [lastSyncedAt, setLastSyncedAt] = useState<string | null>(null);
+
+  // Live judging local cursors & anti-flicker timestamps
+  const [localCursors, setLocalCursors] = useState<Record<string, LaneLiveCursor>>({});
+  const lastLocalTapAtRef = useRef<Record<string, number>>({});
+  const [localFallbackTimers, setLocalFallbackTimers] = useState<Record<number, LocalFallbackTimer>>({});
+  const [clockOffsetMs, setClockOffsetMs] = useState(0);
+
+  // Network, WS, outbox & receipts
+  const [isBrowserOnline, setIsBrowserOnline] = useState(() =>
+    typeof navigator !== 'undefined' ? navigator.onLine : true
+  );
+  const [wsState, setWsState] = useState<WsConnectionState>('disconnected');
+  const [outbox, setOutbox] = useState<OutboxItem[]>([]);
+  const [receipts, setReceipts] = useState<LocalReceiptRecord[]>([]);
+  const [refreshing, setRefreshing] = useState(false);
+  const [syncingOutbox, setSyncingOutbox] = useState(false);
+
+  // Drawers & dialogs
+  const [notesOpen, setNotesOpen] = useState(false);
+  const [unreadNotes, setUnreadNotes] = useState(0);
+  const [syncOpen, setSyncOpen] = useState(false);
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [leaveGuardTarget, setLeaveGuardTarget] = useState<Route | null>(null);
+
+  // PWA install prompt support (Modern Web Guidance)
+  const deferredInstallRef = useRef<BeforeInstallPromptEvent | null>(null);
+  const [canInstallPwa, setCanInstallPwa] = useState(() =>
+    typeof Navigator !== 'undefined' && typeof (Navigator.prototype as unknown as { install?: unknown }).install === 'function'
+  );
+
+  const stompRef = useRef<F2StompManager | null>(null);
+  const outboxRef = useRef<OutboxItem[]>(outbox);
+  outboxRef.current = outbox;
+
+  const api = useMemo(
+    () =>
+      session
+        ? new F2ApiClient({
+            serverUrl: session.serverUrl,
+            apiKey: session.apiKey,
+            judgeCode: session.judgeCode,
+          })
+        : null,
+    [session]
+  );
+
+  const navigate = useCallback((next: Route, replace = false) => {
+    setRoute(next);
+    const path = routeToPath(next);
+    if (window.location.pathname !== path) {
+      if (replace) window.history.replaceState(null, '', path);
+      else window.history.pushState(null, '', path);
+    }
+  }, []);
+
+  // Browser back/forward sync
+  useEffect(() => {
+    const onPopState = () => {
+      const parsed = parseRoute(window.location.pathname);
+      setRoute(session ? parsed : { name: 'login' });
+    };
+    window.addEventListener('popstate', onPopState);
+    return () => window.removeEventListener('popstate', onPopState);
+  }, [session]);
+
+  // Cross-tab theme storage sync & online/offline events & PWA install capture
+  useEffect(() => {
+    const onOnline = () => setIsBrowserOnline(true);
+    const onOffline = () => setIsBrowserOnline(false);
+    const onStorage = (e: StorageEvent) => {
+      if (e.key === 'f2.color-scheme') {
+        const next = getStoredThemePreference();
+        setThemePrefState(next);
+        applyThemePreference(next);
+      }
+    };
+    const onBeforeInstall = (e: Event) => {
+      e.preventDefault();
+      deferredInstallRef.current = e as BeforeInstallPromptEvent;
+      setCanInstallPwa(true);
+    };
+
+    window.addEventListener('online', onOnline);
+    window.addEventListener('offline', onOffline);
+    window.addEventListener('storage', onStorage);
+    window.addEventListener('beforeinstallprompt', onBeforeInstall);
+    return () => {
+      window.removeEventListener('online', onOnline);
+      window.removeEventListener('offline', onOffline);
+      window.removeEventListener('storage', onStorage);
+      window.removeEventListener('beforeinstallprompt', onBeforeInstall);
+    };
+  }, []);
+
+  // Hydrate offline IndexedDB bundle + outbox + receipts on boot
+  useEffect(() => {
+    Promise.all([loadCachedBundle(), listOutbox(), loadLocalReceipts()]).then(
+      ([bundle, queued, recs]) => {
+        if (bundle.eventConfig) {
+          setEventConfig(bundle.eventConfig);
+          applyEventBrandColor(bundle.eventConfig.brandPrimaryColor);
+        }
+        if (bundle.arenas.length) setArenas(bundle.arenas);
+        if (bundle.workouts.length) setWorkouts(bundle.workouts);
+        if (bundle.heats.length) setHeats(bundle.heats);
+        if (bundle.judges.length) setJudges(bundle.judges);
+        if (bundle.judgeNotes.length) setJudgeNotes(bundle.judgeNotes);
+        if (bundle.lastSyncedAt) setLastSyncedAt(bundle.lastSyncedAt);
+        setOutbox(queued);
+        setReceipts(recs);
+      }
+    );
+  }, []);
+
+  const mergeHeatFromServer = useCallback((incoming: HeatResponse) => {
+    setClockOffsetMs(computeClockOffsetMs(incoming.timer.serverTime, Date.now()));
+    setHeats((prev) => {
+      const exists = prev.some((h) => h.id === incoming.id);
+      const next = exists ? prev.map((h) => (h.id === incoming.id ? incoming : h)) : [...prev, incoming];
+      return next;
+    });
+
+    // Update local lane cursors unless the judge tapped locally within the last 900ms or has a queued offline update
+    const now = Date.now();
+    const isReset = incoming.timer.status === 'SCHEDULED';
+    setLocalCursors((prev) => {
+      let changed = false;
+      const next = { ...prev };
+      for (const l of incoming.lanes) {
+        const key = `${incoming.id}:${l.laneNumber}`;
+        const hasQueued = outboxRef.current.some((i) => i.key === `live:${key}`);
+        const recentTap = now - (lastLocalTapAtRef.current[key] ?? 0) < 900;
+        if (isReset || (!hasQueued && !recentTap)) {
+          next[key] = laneToCursor(l);
+          changed = true;
+        }
+      }
+      return changed ? next : prev;
+    });
+
+    // Clear local fallback timer once the real server starts the heat
+    if (incoming.timer.status !== 'SCHEDULED' && incoming.timer.status !== 'WARMUP') {
+      setLocalFallbackTimers((prev) => {
+        if (!prev[incoming.id]) return prev;
+        const copy = { ...prev };
+        delete copy[incoming.id];
+        return copy;
+      });
+    }
+  }, []);
+
+  // Full offline prefetch of event data
+  const refreshAllData = useCallback(async () => {
+    if (!api) return;
+    setRefreshing(true);
+    try {
+      const [cfgRes, arenasRes, workoutsRes, heatsRes, judgesRes, notesRes] =
+        await Promise.allSettled([
+          api.getEventConfig(),
+          api.getArenas(true),
+          api.getWorkouts(true),
+          api.getHeats(),
+          api.getJudges(true),
+          api.getJudgeNotes(),
+        ]);
+
+      const nextCfg = cfgRes.status === 'fulfilled' ? cfgRes.value : eventConfig;
+      const nextArenas = arenasRes.status === 'fulfilled' ? arenasRes.value : arenas;
+      const nextWorkouts = workoutsRes.status === 'fulfilled' ? workoutsRes.value : workouts;
+      const nextHeats = heatsRes.status === 'fulfilled' ? heatsRes.value : heats;
+      const nextJudges = judgesRes.status === 'fulfilled' ? judgesRes.value : judges;
+      const nextNotes = notesRes.status === 'fulfilled' ? notesRes.value : judgeNotes;
+      const syncedAt = new Date().toISOString();
+
+      if (cfgRes.status === 'fulfilled') {
+        setEventConfig(cfgRes.value);
+        applyEventBrandColor(cfgRes.value.brandPrimaryColor);
+      }
+      if (arenasRes.status === 'fulfilled') setArenas(arenasRes.value);
+      if (workoutsRes.status === 'fulfilled') setWorkouts(workoutsRes.value);
+      if (heatsRes.status === 'fulfilled') {
+        setHeats(heatsRes.value);
+        if (heatsRes.value[0]?.timer?.serverTime) {
+          setClockOffsetMs(computeClockOffsetMs(heatsRes.value[0].timer.serverTime, Date.now()));
+        }
+      }
+      if (judgesRes.status === 'fulfilled') setJudges(judgesRes.value);
+      if (notesRes.status === 'fulfilled') setJudgeNotes(notesRes.value);
+      setLastSyncedAt(syncedAt);
+
+      await saveCachedBundle({
+        eventConfig: nextCfg,
+        arenas: nextArenas,
+        workouts: nextWorkouts,
+        heats: nextHeats,
+        judges: nextJudges,
+        judgeNotes: nextNotes,
+        lastSyncedAt: syncedAt,
+      });
+    } finally {
+      setRefreshing(false);
+    }
+  }, [api, arenas, eventConfig, heats, judgeNotes, judges, workouts]);
+
+  // Drain offline outbox queue
+  const runOutboxFlush = useCallback(async () => {
+    if (!api || syncingOutbox) return;
+    const currentQueue = await listOutbox();
+    if (!currentQueue.some((i) => i.status === 'pending')) {
+      setOutbox(currentQueue);
+      return;
+    }
+    setSyncingOutbox(true);
+    try {
+      const res = await flushOutbox(api);
+      for (const h of res.updatedHeats) {
+        mergeHeatFromServer(h);
+      }
+      if (res.postedNotes.length > 0) {
+        setJudgeNotes((prev) => {
+          const ids = new Set(prev.map((n) => n.id));
+          return [...res.postedNotes.filter((n) => !ids.has(n.id)), ...prev];
+        });
+      }
+      const [updatedQueue, updatedReceipts] = await Promise.all([
+        listOutbox(),
+        loadLocalReceipts(),
+      ]);
+      setOutbox(updatedQueue);
+      setReceipts(updatedReceipts);
+    } finally {
+      setSyncingOutbox(false);
+    }
+  }, [api, mergeHeatFromServer, syncingOutbox]);
+
+  // Connect STOMP + initial prefetch when session becomes active
+  useEffect(() => {
+    if (!session) {
+      stompRef.current?.disconnect();
+      stompRef.current = null;
+      return;
+    }
+
+    const mgr = new F2StompManager({
+      onStatusChange: (st) => {
+        setWsState(st);
+        if (st === 'connected') {
+          runOutboxFlush();
+        }
+      },
+      onHeatUpdate: (heat) => {
+        mergeHeatFromServer(heat);
+      },
+      onJudgeNote: (note) => {
+        setJudgeNotes((prev) => (prev.some((n) => n.id === note.id) ? prev : [note, ...prev]));
+        setUnreadNotes((u) => (notesOpen ? 0 : u + 1));
+      },
+    });
+    stompRef.current = mgr;
+    if (isBrowserOnline) {
+      mgr.connect(session.serverUrl, session.apiKey, session.judgeCode);
+      refreshAllData();
+    }
+
+    return () => {
+      mgr.disconnect();
+      stompRef.current = null;
+    };
+  }, [session?.serverUrl, session?.apiKey, session?.judgeCode]);
+
+  // Reconnect & flush when browser regains network
+  useEffect(() => {
+    if (!session || !isBrowserOnline) return;
+    if (stompRef.current && !stompRef.current.isConnected) {
+      stompRef.current.connect(session.serverUrl, session.apiKey, session.judgeCode);
+    }
+    runOutboxFlush();
+  }, [isBrowserOnline, session]);
+
+  // Periodic background outbox retry every 12s while pending items exist
+  useEffect(() => {
+    if (!session || !isBrowserOnline) return;
+    const id = window.setInterval(() => {
+      if (outboxRef.current.some((i) => i.status === 'pending')) {
+        runOutboxFlush();
+      }
+    }, 12_000);
+    return () => window.clearInterval(id);
+  }, [isBrowserOnline, runOutboxFlush, session]);
+
+  // Watch active heat topic over STOMP
+  const activeHeatId =
+    route.name === 'lane' || route.name === 'scorecard' || route.name === 'head'
+      ? route.heatId
+      : null;
+
+  useEffect(() => {
+    stompRef.current?.watchHeat(activeHeatId);
+    if (activeHeatId != null && api && isBrowserOnline) {
+      api
+        .getHeat(activeHeatId)
+        .then(mergeHeatFromServer)
+        .catch(() => {});
+    }
+  }, [activeHeatId, api, isBrowserOnline, mergeHeatFromServer]);
+
+  // Hydrate persisted lane draft when opening a lane
+  const activeLaneKey =
+    route.name === 'lane' || route.name === 'scorecard'
+      ? `${route.heatId}:${route.laneNumber}`
+      : null;
+
+  useEffect(() => {
+    if (!activeLaneKey) return;
+    kvGet<LaneLiveCursor>(`laneDraft:${activeLaneKey}`).then((draft) => {
+      if (!draft) return;
+      const hasQueued = outboxRef.current.some((i) => i.key === `live:${activeLaneKey}`);
+      if (hasQueued) {
+        setLocalCursors((prev) => ({ ...prev, [activeLaneKey]: draft }));
+      }
+    });
+  }, [activeLaneKey]);
+
+  const activeHeat = useMemo(
+    () => (activeHeatId != null ? heats.find((h) => h.id === activeHeatId) ?? null : null),
+    [activeHeatId, heats]
+  );
+
+  const activeWorkout = useMemo(
+    () => (activeHeat ? workouts.find((w) => w.id === activeHeat.workoutId) ?? null : null),
+    [activeHeat, workouts]
+  );
+
+  const activeLane = useMemo(() => {
+    if (!activeHeat || (route.name !== 'lane' && route.name !== 'scorecard')) return null;
+    return activeHeat.lanes.find((l) => l.laneNumber === route.laneNumber) ?? null;
+  }, [activeHeat, route]);
+
+  const activeCursor: LaneLiveCursor | null = useMemo(() => {
+    if (!activeHeat || !activeLane) return null;
+    const key = `${activeHeat.id}:${activeLane.laneNumber}`;
+    return localCursors[key] ?? laneToCursor(activeLane);
+  }, [activeHeat, activeLane, localCursors]);
+
+  // Compute next heat on the same lane when Lane Lock is enabled
+  const nextLockedHeat = useMemo(() => {
+    if (!prefs.laneLock || !activeHeat) return null;
+    const upcoming = heats.filter(
+      (h) =>
+        h.id !== activeHeat.id &&
+        h.arenaId === prefs.laneLock!.arenaId &&
+        h.timer.status !== 'COMPLETED' &&
+        h.heatNumber >= activeHeat.heatNumber &&
+        h.lanes.some(
+          (l) => l.laneNumber === prefs.laneLock!.laneNumber && l.participantId != null
+        )
+    );
+    const next = upcoming[0];
+    return next
+      ? {
+          heatId: next.id,
+          heatNumber: next.heatNumber,
+          laneNumber: prefs.laneLock.laneNumber,
+        }
+      : null;
+  }, [activeHeat, heats, prefs.laneLock]);
+
+  // Handle every live rep / no-rep / weight / tiebreak / finish tap
+  const handleLaneCursorUpdate = useCallback(
+    async (next: LaneLiveCursor, allowBackendSync: boolean) => {
+      if (!activeHeat || !activeLane || !session) return;
+      const key = `${activeHeat.id}:${activeLane.laneNumber}`;
+      lastLocalTapAtRef.current[key] = Date.now();
+      setLocalCursors((prev) => ({ ...prev, [key]: next }));
+      kvSet(`laneDraft:${key}`, next).catch(() => {});
+
+      if (!allowBackendSync) return;
+
+      const payload: LiveLaneUpdateRequest = {
+        liveStatus: next.liveStatus,
+        currentBlockIndex: next.currentBlockIndex,
+        currentRound: next.currentRound,
+        currentMovementIndex: next.currentMovementIndex,
+        currentReps: next.currentReps,
+        noRepCount: next.noRepCount,
+        currentWeight: next.currentWeight,
+        tiebreakSeconds: next.lastTiebreakSeconds,
+        finishTimeSeconds: next.liveStatus === 'FINISHED' ? next.finishTimeSeconds : null,
+        judgeCode: session.judgeCode || undefined,
+      };
+
+      // Send immediately via STOMP if connected, otherwise coalesce into IndexedDB outbox
+      const sentWs =
+        isBrowserOnline &&
+        stompRef.current?.publishLaneUpdate(activeHeat.id, activeLane.laneNumber, payload);
+
+      if (!sentWs) {
+        const label = `H${activeHeat.heatNumber} · L${activeLane.laneNumber} (${activeLane.participantName || ''})`;
+        await enqueueLiveUpdate(activeHeat.id, activeLane.laneNumber, label, payload);
+        setOutbox(await listOutbox());
+      }
+    },
+    [activeHeat, activeLane, isBrowserOnline, session]
+  );
+
+  // Guard leaving an active heat lane accidentally
+  function requestNavigate(target: Route) {
+    if (
+      route.name === 'lane' &&
+      target.name === 'heats' &&
+      activeHeat &&
+      (activeHeat.timer.status === 'RUNNING' ||
+        activeHeat.timer.status === 'COUNTDOWN' ||
+        activeHeat.timer.status === 'PAUSED')
+    ) {
+      setLeaveGuardTarget(target);
+      return;
+    }
+    navigate(target);
+  }
+
+  async function handleSendJudgeNote(message: string, pinned: boolean) {
+    if (!session) return;
+    const payload = {
+      workoutId: activeHeat?.workoutId ?? null,
+      heatId: activeHeat?.id ?? null,
+      message,
+      pinned,
+      authorName: session.judgeName || undefined,
+      judgeCode: session.judgeCode || undefined,
+    };
+
+    if (isBrowserOnline && api) {
+      try {
+        const created = await api.postJudgeNote(payload);
+        setJudgeNotes((prev) => (prev.some((n) => n.id === created.id) ? prev : [created, ...prev]));
+        return;
+      } catch (err) {
+        if (!(err instanceof ApiError && err.isNetworkError)) throw err;
+      }
+    }
+
+    await enqueueJudgeNote(
+      activeHeat ? `Note · H${activeHeat.heatNumber}` : 'Judge Note',
+      payload
+    );
+    setOutbox(await listOutbox());
+  }
+
+  async function handleInstallPwa() {
+    const navInstall = (navigator as unknown as { install?: () => Promise<void> }).install;
+    if (typeof navInstall === 'function') {
+      try {
+        await navInstall.call(navigator);
+        setCanInstallPwa(false);
+      } catch {
+        // user canceled
+      }
+      return;
+    }
+    if (deferredInstallRef.current) {
+      const prompt = deferredInstallRef.current;
+      deferredInstallRef.current = null;
+      await prompt.prompt();
+      await prompt.userChoice;
+      setCanInstallPwa(false);
+    }
+  }
+
+  function updatePrefs(patch: Partial<TerminalPreferences>) {
+    setPrefs((prev) => {
+      const next = { ...prev, ...patch };
+      savePreferences(next);
+      return next;
+    });
+  }
+
+  const pendingCount = outbox.filter((i) => i.status === 'pending').length;
+  const conflictCount = outbox.filter((i) => i.status === 'conflict').length;
+
+  const showBack = route.name !== 'login' && route.name !== 'heats';
+  const headerTitle =
+    route.name === 'lane' && activeHeat
+      ? `${t(locale, 'heat')} ${activeHeat.heatNumber} · ${t(locale, 'lane')} ${route.laneNumber}`
+      : route.name === 'scorecard' && activeHeat
+        ? `${t(locale, 'scorecard')} · L${route.laneNumber}`
+        : route.name === 'head' && activeHeat
+          ? `${t(locale, 'headConsoleTitle')} · H${activeHeat.heatNumber}`
+          : undefined;
+  const headerSubtitle =
+    route.name !== 'login' && route.name !== 'heats' && activeHeat
+      ? `${activeHeat.arenaName} · E${activeHeat.eventNumber} ${activeHeat.workoutName}`
+      : undefined;
+
+  return (
+    <div class="flex min-h-dvh flex-col bg-[var(--bg-canvas)] text-[var(--ink-primary)]">
+      <TopBar
+        locale={locale}
+        eventConfig={eventConfig}
+        session={session}
+        wsState={wsState}
+        isBrowserOnline={isBrowserOnline}
+        pendingCount={pendingCount}
+        conflictCount={conflictCount}
+        themePref={themePref}
+        showBack={showBack}
+        onBack={() => {
+          if (route.name === 'scorecard') {
+            navigate({ name: 'lane', heatId: route.heatId, laneNumber: route.laneNumber });
+          } else {
+            requestNavigate({ name: 'heats' });
+          }
+        }}
+        titleOverride={headerTitle}
+        subtitleOverride={headerSubtitle}
+        showNotesButton={Boolean(session)}
+        unreadNotesCount={unreadNotes}
+        onOpenNotes={() => {
+          setUnreadNotes(0);
+          setNotesOpen(true);
+        }}
+        onOpenSync={() => setSyncOpen(true)}
+        onToggleTheme={() => setThemePrefState((cur) => toggleQuickTheme(cur))}
+        onOpenSettings={() => setSettingsOpen(true)}
+      />
+
+      {route.name === 'login' || !session ? (
+        <LoginView
+          locale={locale}
+          cachedEvent={eventConfig}
+          hasCachedSession={Boolean(eventConfig && heats.length > 0)}
+          onAuthenticated={(newSession, loadedJudges) => {
+            saveSession(newSession);
+            setSession(newSession);
+            if (loadedJudges.length > 0) setJudges(loadedJudges);
+            navigate({ name: 'heats' }, true);
+          }}
+          onContinueOffline={() => {
+            const offlineSession: SessionConfig = session ?? {
+              serverUrl: '',
+              apiKey: '',
+              judgeCode: '',
+              judgeName: 'Offline Judge',
+              role: 'JUDGE',
+              securityEnabled: true,
+              canJudge: true,
+              canHeadJudge: false,
+              canAdmin: false,
+            };
+            saveSession(offlineSession);
+            setSession(offlineSession);
+            navigate({ name: 'heats' }, true);
+          }}
+        />
+      ) : route.name === 'heats' ? (
+        <HeatsView
+          locale={locale}
+          session={session}
+          arenas={arenas}
+          heats={heats}
+          laneLock={prefs.laneLock}
+          lastSyncedAt={lastSyncedAt}
+          refreshing={refreshing}
+          onRefresh={() => {
+            refreshAllData();
+            runOutboxFlush();
+          }}
+          onSetLaneLock={(lock: LaneLockConfig | null) => updatePrefs({ laneLock: lock })}
+          onSelectLane={(heatId, laneNumber) => navigate({ name: 'lane', heatId, laneNumber })}
+          onOpenHeadConsole={(heatId) => navigate({ name: 'head', heatId })}
+        />
+      ) : route.name === 'head' && activeHeat && api && session.canHeadJudge ? (
+        <HeadJudgeView
+          locale={locale}
+          heat={activeHeat}
+          allHeats={heats}
+          workout={activeWorkout}
+          clockOffsetMs={clockOffsetMs}
+          api={api}
+          onHeatUpdated={mergeHeatFromServer}
+          onHeatsUpdated={(list) => list.forEach(mergeHeatFromServer)}
+          onJumpToLane={(laneNumber) =>
+            navigate({ name: 'lane', heatId: activeHeat.id, laneNumber })
+          }
+          onSendTimerViaWs={(action, countdown) =>
+            Boolean(stompRef.current?.publishTimerCommand(activeHeat.id, action, countdown))
+          }
+        />
+      ) : route.name === 'scorecard' && activeHeat && activeLane && activeCursor && api ? (
+        <ScorecardView
+          locale={locale}
+          heat={activeHeat}
+          lane={activeLane}
+          workout={activeWorkout}
+          eventConfig={eventConfig}
+          session={session}
+          liveCursor={activeCursor}
+          isOnline={isBrowserOnline}
+          api={api}
+          nextLockedHeat={nextLockedHeat}
+          onSubmitted={async () => {
+            setOutbox(await listOutbox());
+            setReceipts(await loadLocalReceipts());
+          }}
+          onBackToLane={() =>
+            navigate({ name: 'lane', heatId: activeHeat.id, laneNumber: activeLane.laneNumber })
+          }
+          onGoNextLockedHeat={(heatId, laneNumber) =>
+            navigate({ name: 'lane', heatId, laneNumber })
+          }
+        />
+      ) : route.name === 'lane' && activeHeat && activeLane && activeCursor ? (
+        <JudgeLaneView
+          locale={locale}
+          heat={activeHeat}
+          lane={activeLane}
+          workout={activeWorkout}
+          cursor={activeCursor}
+          clockOffsetMs={clockOffsetMs}
+          prefs={prefs}
+          isOnline={isBrowserOnline}
+          canHeadJudge={session.canHeadJudge}
+          localFallbackTimer={localFallbackTimers[activeHeat.id] ?? null}
+          nextLockedHeat={nextLockedHeat}
+          onUpdateCursor={handleLaneCursorUpdate}
+          onStartLocalFallback={() =>
+            setLocalFallbackTimers((prev) => ({
+              ...prev,
+              [activeHeat.id]: {
+                heatId: activeHeat.id,
+                startedAtMs: Date.now(),
+                stoppedAtMs: null,
+              },
+            }))
+          }
+          onStopLocalFallback={() =>
+            setLocalFallbackTimers((prev) => {
+              const cur = prev[activeHeat.id];
+              if (!cur) return prev;
+              return {
+                ...prev,
+                [activeHeat.id]: { ...cur, stoppedAtMs: Date.now() },
+              };
+            })
+          }
+          onOpenScorecard={() =>
+            navigate({ name: 'scorecard', heatId: activeHeat.id, laneNumber: activeLane.laneNumber })
+          }
+          onOpenHeadConsole={() => navigate({ name: 'head', heatId: activeHeat.id })}
+          onGoNextLockedHeat={(heatId, laneNumber) =>
+            navigate({ name: 'lane', heatId, laneNumber })
+          }
+          onToggleAudio={() => updatePrefs({ audioEnabled: !prefs.audioEnabled })}
+        />
+      ) : (
+        <main class="mx-auto flex max-w-md flex-1 flex-col items-center justify-center gap-3 p-6 text-center">
+          <p class="text-sm text-[var(--ink-secondary)]">{t(locale, 'noHeatsFound')}</p>
+          <button
+            type="button"
+            onClick={() => navigate({ name: 'heats' })}
+            class="btn-tactile h-10 rounded-md bg-[var(--accent)] px-4 text-sm font-semibold text-[var(--accent-ink)]"
+          >
+            {t(locale, 'heatsTitle')}
+          </button>
+        </main>
+      )}
+
+      {/* Drawers */}
+      <JudgeNotesDrawer
+        open={notesOpen}
+        onClose={() => setNotesOpen(false)}
+        locale={locale}
+        notes={judgeNotes}
+        heatId={activeHeat?.id ?? null}
+        workoutId={activeHeat?.workoutId ?? null}
+        canPin={Boolean(session?.canHeadJudge)}
+        onSendNote={handleSendJudgeNote}
+      />
+
+      <SyncQueueDrawer
+        open={syncOpen}
+        onClose={() => setSyncOpen(false)}
+        locale={locale}
+        outbox={outbox}
+        receipts={receipts}
+        syncing={syncingOutbox}
+        onSyncNow={() => runOutboxFlush()}
+        onRetryItem={async (key) => {
+          await markOutboxItemPending(key);
+          setOutbox(await listOutbox());
+          runOutboxFlush();
+        }}
+        onDiscardItem={async (key) => {
+          await removeOutboxItem(key);
+          setOutbox(await listOutbox());
+        }}
+        onFixScorePin={async (key, newPin) => {
+          await updateQueuedScorePinAndRetry(key, newPin);
+          setOutbox(await listOutbox());
+          runOutboxFlush();
+        }}
+        onExportBackup={buildBackupExportJson}
+      />
+
+      <SettingsDrawer
+        open={settingsOpen}
+        onClose={() => setSettingsOpen(false)}
+        locale={locale}
+        onSetLocale={(l) => {
+          setLocaleState(l);
+          saveLocale(l);
+        }}
+        themePref={themePref}
+        onSetThemePref={(p) => {
+          setThemePrefState(p);
+          applyThemePreference(p);
+        }}
+        prefs={prefs}
+        onUpdatePrefs={updatePrefs}
+        session={session}
+        canInstallPwa={canInstallPwa}
+        onInstallPwa={handleInstallPwa}
+        onDisconnect={() => {
+          clearSession();
+          setSession(null);
+          navigate({ name: 'login' }, true);
+        }}
+      />
+
+      {/* Active Heat Accidental-Exit Confirmation Dialog */}
+      <NativeDialog
+        open={leaveGuardTarget != null}
+        onClose={() => setLeaveGuardTarget(null)}
+        titleId="leave-heat-title"
+      >
+        <div class="p-5">
+          <h1 id="leave-heat-title" class="text-lg font-semibold text-[var(--ink-primary)]">
+            {t(locale, 'leaveHeatTitle')}
+          </h1>
+          <p class="mt-2 text-sm text-[var(--ink-secondary)]">{t(locale, 'leaveHeatBody')}</p>
+          <div class="mt-5 flex justify-end gap-2">
+            <button
+              type="button"
+              autofocus
+              onClick={() => setLeaveGuardTarget(null)}
+              class="btn-tactile h-10 rounded-md border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-4 text-sm font-semibold text-[var(--ink-primary)]"
+            >
+              {t(locale, 'stayHere')}
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                const target = leaveGuardTarget;
+                setLeaveGuardTarget(null);
+                if (target) navigate(target);
+              }}
+              class="btn-tactile h-10 rounded-md bg-[var(--signal-warn)] px-4 text-sm font-bold text-[var(--signal-warn-ink)]"
+            >
+              {t(locale, 'leaveAnyway')}
+            </button>
+          </div>
+        </div>
+      </NativeDialog>
+    </div>
+  );
+}

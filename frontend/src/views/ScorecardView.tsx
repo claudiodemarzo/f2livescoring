@@ -1,0 +1,793 @@
+import { useEffect, useMemo, useState } from 'preact/hooks';
+import { ApiError, type F2ApiClient } from '../lib/api';
+import { t, type Locale } from '../lib/i18n';
+import type { SessionConfig } from '../lib/session';
+import { enqueueScoreSubmission, recordLocalReceipt } from '../lib/syncEngine';
+import { formatSeconds, parseTimeInputToSeconds } from '../lib/timerEngine';
+import { resolveBlockScoreType, unitToShortLabel, type LaneLiveCursor } from '../lib/workoutEngine';
+import type {
+  EventConfigResponse,
+  HeatLaneResponse,
+  HeatResponse,
+  ScoreOutcome,
+  ScoreResponse,
+  SubmitScoreRequest,
+  WorkoutBlockResponse,
+  WorkoutResponse,
+} from '../types/api';
+import { NativeDialog } from '../components/NativeDialog';
+import { IconCheck, IconChevronRight, IconLock, IconShield } from '../components/Icons';
+
+interface ScorecardViewProps {
+  locale: Locale;
+  heat: HeatResponse;
+  lane: HeatLaneResponse;
+  workout: WorkoutResponse | null;
+  eventConfig: EventConfigResponse | null;
+  session: SessionConfig;
+  liveCursor: LaneLiveCursor;
+  isOnline: boolean;
+  api: F2ApiClient;
+  nextLockedHeat: { heatId: number; heatNumber: number; laneNumber: number } | null;
+  onSubmitted: () => void;
+  onBackToLane: () => void;
+  onGoNextLockedHeat?: (heatId: number, laneNumber: number) => void;
+}
+
+interface BlockDraft {
+  outcome: ScoreOutcome;
+  timeText: string;
+  repsText: string;
+  numericText: string;
+  tiebreakText: string;
+  penaltyRepsText: string;
+  penaltySecondsText: string;
+  noRepText: string;
+  notes: string;
+}
+
+function initialDraftForBlock(
+  block: WorkoutBlockResponse,
+  cursor: LaneLiveCursor,
+  existing?: ScoreResponse | null
+): BlockDraft {
+  if (existing) {
+    return {
+      outcome: existing.outcome,
+      timeText: existing.timeSeconds != null ? formatSeconds(existing.timeSeconds, true) : '',
+      repsText: existing.reps != null ? String(existing.reps) : '',
+      numericText: existing.numericValue != null ? String(existing.numericValue) : '',
+      tiebreakText:
+        existing.tiebreakSeconds != null ? formatSeconds(existing.tiebreakSeconds, true) : '',
+      penaltyRepsText: String(existing.penaltyReps ?? 0),
+      penaltySecondsText: String(existing.penaltySeconds ?? 0),
+      noRepText: String(existing.noRepCount ?? 0),
+      notes: existing.notes ?? '',
+    };
+  }
+
+  const scoreType = resolveBlockScoreType(block);
+  let outcome: ScoreOutcome = 'COMPLETED';
+  if (cursor.liveStatus === 'CAPPED') outcome = 'CAPPED';
+  else if (cursor.liveStatus === 'DNS') outcome = 'DNS';
+  else if (cursor.liveStatus === 'DNF') outcome = 'DNF';
+  else if (scoreType === 'TIME' && cursor.finishTimeSeconds == null) outcome = 'CAPPED';
+
+  return {
+    outcome,
+    timeText:
+      cursor.finishTimeSeconds != null ? formatSeconds(cursor.finishTimeSeconds, true) : '',
+    repsText: String(cursor.currentReps ?? 0),
+    numericText:
+      scoreType === 'WEIGHT' && cursor.currentWeight != null
+        ? String(cursor.currentWeight)
+        : scoreType !== 'TIME' && scoreType !== 'REPS'
+          ? String(cursor.currentReps ?? 0)
+          : '',
+    tiebreakText:
+      cursor.lastTiebreakSeconds != null ? formatSeconds(cursor.lastTiebreakSeconds, true) : '',
+    penaltyRepsText: '0',
+    penaltySecondsText: '0',
+    noRepText: String(cursor.noRepCount ?? 0),
+    notes: '',
+  };
+}
+
+function computeSummaryDisplay(block: WorkoutBlockResponse, draft: BlockDraft): string {
+  if (['DNS', 'DNF', 'WD', 'DQ'].includes(draft.outcome)) return draft.outcome;
+  const st = resolveBlockScoreType(block);
+  if (st === 'TIME') {
+    if (draft.outcome === 'CAPPED') {
+      const reps = Math.max(0, parseInt(draft.repsText || '0', 10) || 0);
+      if (block.targetTotalReps && block.targetTotalReps > 0) {
+        const rem = Math.max(0, block.targetTotalReps - reps);
+        return `CAP + ${rem} (${reps} reps)`;
+      }
+      return `CAP (${reps} reps)`;
+    }
+    return draft.timeText || '--:--';
+  }
+  if (st === 'REPS') {
+    return `${Math.max(0, parseInt(draft.repsText || '0', 10) || 0)} reps`;
+  }
+  const unit = unitToShortLabel(block.movements[0]?.unit, st);
+  return `${draft.numericText || '0'} ${unit}`;
+}
+
+export function ScorecardView({
+  locale,
+  heat,
+  lane,
+  workout,
+  eventConfig,
+  session,
+  liveCursor,
+  isOnline,
+  api,
+  nextLockedHeat,
+  onSubmitted,
+  onBackToLane,
+  onGoNextLockedHeat,
+}: ScorecardViewProps) {
+  const scoredBlocks = useMemo(() => {
+    const blocks = workout?.blocks ?? [];
+    return [...blocks].filter((b) => b.scored).sort((a, b) => a.orderIndex - b.orderIndex);
+  }, [workout]);
+
+  const [activeBlockIdx, setActiveBlockIdx] = useState(0);
+  const [existingByBlock, setExistingByBlock] = useState<Record<number, ScoreResponse>>({});
+  const [drafts, setDrafts] = useState<Record<number, BlockDraft>>({});
+  const [submittedReceipt, setSubmittedReceipt] = useState<
+    Record<number, { status: 'synced' | 'queued'; display: string; confirmed: boolean }>
+  >({});
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [submitting, setSubmitting] = useState(false);
+
+  // Isolated Athlete PIN modal state
+  const [pinModalOpen, setPinModalOpen] = useState(false);
+  const [athletePin, setAthletePin] = useState('');
+  const [pinError, setPinError] = useState<string | null>(null);
+
+  const activeBlock = scoredBlocks[activeBlockIdx] ?? scoredBlocks[0] ?? null;
+
+  useEffect(() => {
+    if (!lane.participantId || !workout) return;
+    let cancelled = false;
+    api
+      .getScores({ workoutId: workout.id, participantId: lane.participantId })
+      .then((list) => {
+        if (cancelled) return;
+        const map: Record<number, ScoreResponse> = {};
+        for (const s of list) map[s.workoutBlockId] = s;
+        setExistingByBlock(map);
+      })
+      .catch(() => {
+        // offline: use live cursor drafts
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [api, lane.participantId, workout?.id]);
+
+  useEffect(() => {
+    setDrafts((prev) => {
+      const next = { ...prev };
+      for (const b of scoredBlocks) {
+        if (!next[b.id]) {
+          next[b.id] = initialDraftForBlock(b, liveCursor, existingByBlock[b.id]);
+        }
+      }
+      return next;
+    });
+  }, [scoredBlocks, existingByBlock]);
+
+  if (!activeBlock || !lane.participantId) {
+    return (
+      <main class="mx-auto max-w-xl p-6 text-center text-sm text-[var(--ink-muted)]">
+        No scored blocks configured for this workout.
+      </main>
+    );
+  }
+
+  const draft =
+    drafts[activeBlock.id] ??
+    initialDraftForBlock(activeBlock, liveCursor, existingByBlock[activeBlock.id]);
+  const scoreType = resolveBlockScoreType(activeBlock);
+  const unitLabel = unitToShortLabel(activeBlock.movements[0]?.unit, scoreType);
+  const blockLabel = activeBlock.scoreLabel || activeBlock.name || `Block ${activeBlock.orderIndex + 1}`;
+  const summaryPreview = computeSummaryDisplay(activeBlock, draft);
+
+  function updateDraft(patch: Partial<BlockDraft>) {
+    setDrafts((prev) => ({
+      ...prev,
+      [activeBlock.id]: { ...draft, ...patch },
+    }));
+  }
+
+  function buildPayload(pinOverride: string | null): SubmitScoreRequest | string {
+    const isTerminalNoScore = ['DNS', 'DNF', 'WD', 'DQ'].includes(draft.outcome);
+    let timeSeconds: number | null = null;
+    let reps: number | null = null;
+    let numericValue: number | null = null;
+
+    if (!isTerminalNoScore) {
+      if (scoreType === 'TIME') {
+        if (draft.outcome === 'COMPLETED') {
+          timeSeconds = parseTimeInputToSeconds(draft.timeText);
+          if (timeSeconds == null) {
+            return locale === 'it'
+              ? 'Inserisci un tempo valido (MM:SS o MM:SS.cc).'
+              : 'Enter a valid completion time (MM:SS or MM:SS.cc).';
+          }
+        }
+        if (draft.repsText.trim()) {
+          reps = Math.max(0, parseInt(draft.repsText, 10) || 0);
+        }
+      } else if (scoreType === 'REPS') {
+        reps = Math.max(0, parseInt(draft.repsText || '0', 10) || 0);
+      } else {
+        const num = Number(draft.numericText);
+        if (!Number.isFinite(num) || num < 0) {
+          return locale === 'it' ? 'Inserisci un valore numerico valido.' : 'Enter a valid numeric value.';
+        }
+        numericValue = num;
+        if (draft.repsText.trim()) {
+          reps = Math.max(0, parseInt(draft.repsText, 10) || 0);
+        }
+      }
+    }
+
+    const tiebreakSeconds = draft.tiebreakText.trim()
+      ? parseTimeInputToSeconds(draft.tiebreakText)
+      : null;
+
+    return {
+      participantId: lane.participantId!,
+      workoutBlockId: activeBlock.id,
+      heatLaneId: lane.id,
+      judgeCode: session.judgeCode || undefined,
+      outcome: draft.outcome,
+      timeSeconds,
+      reps,
+      numericValue,
+      tiebreakSeconds,
+      penaltyReps: Math.max(0, parseInt(draft.penaltyRepsText || '0', 10) || 0),
+      penaltySeconds: Math.max(0, Number(draft.penaltySecondsText || '0') || 0),
+      noRepCount: Math.max(0, parseInt(draft.noRepText || '0', 10) || 0),
+      athletePin: pinOverride && pinOverride.trim() ? pinOverride.trim() : undefined,
+      notes: draft.notes.trim() || undefined,
+    };
+  }
+
+  async function submitWithPin(pin: string | null) {
+    setErrorMsg(null);
+    setPinError(null);
+    const built = buildPayload(pin);
+    if (typeof built === 'string') {
+      if (pinModalOpen) setPinError(built);
+      else setErrorMsg(built);
+      return;
+    }
+
+    setSubmitting(true);
+    try {
+      if (!isOnline) {
+        throw new ApiError('Offline', 0, true);
+      }
+      const saved = await api.submitScore(built);
+      setExistingByBlock((prev) => ({ ...prev, [activeBlock.id]: saved }));
+      const { athletePin: _pin, ...safePayload } = built;
+      await recordLocalReceipt({
+        synced: true,
+        participantName: lane.participantName || 'Athlete',
+        workoutName: heat.workoutName,
+        scoreLabel: blockLabel,
+        summaryText: saved.formattedDisplay || summaryPreview,
+        payload: { ...safePayload, hadAthletePin: Boolean(pin) },
+      });
+      setSubmittedReceipt((prev) => ({
+        ...prev,
+        [activeBlock.id]: {
+          status: 'synced',
+          display: saved.formattedDisplay || summaryPreview,
+          confirmed: saved.athleteConfirmed,
+        },
+      }));
+      setPinModalOpen(false);
+      setAthletePin('');
+      onSubmitted();
+    } catch (err) {
+      if (err instanceof ApiError && (err.isNetworkError || err.status >= 500)) {
+        // Offline-first fallback: persist in outbox so judge never loses a scorecard
+        await enqueueScoreSubmission({
+          heatId: heat.id,
+          laneNumber: lane.laneNumber,
+          participantName: lane.participantName || 'Athlete',
+          workoutName: heat.workoutName,
+          scoreLabel: blockLabel,
+          summaryText: summaryPreview,
+          payload: built,
+        });
+        setSubmittedReceipt((prev) => ({
+          ...prev,
+          [activeBlock.id]: {
+            status: 'queued',
+            display: summaryPreview,
+            confirmed: Boolean(pin),
+          },
+        }));
+        setPinModalOpen(false);
+        setAthletePin('');
+        onSubmitted();
+      } else if (err instanceof ApiError && err.status === 403 && pinModalOpen) {
+        setPinError(t(locale, 'athletePinInvalid'));
+        setAthletePin('');
+      } else {
+        const msg = err instanceof ApiError ? err.message : t(locale, 'serverUnreachable');
+        if (pinModalOpen) setPinError(msg);
+        else setErrorMsg(msg);
+      }
+    } finally {
+      setSubmitting(false);
+    }
+  }
+
+  const receipt = submittedReceipt[activeBlock.id];
+  const existingScore = existingByBlock[activeBlock.id];
+
+  return (
+    <main class="pb-safe mx-auto w-full max-w-2xl flex-1 space-y-4 px-3 py-4 sm:px-4">
+      {/* Athlete & Heat Banner */}
+      <section class="rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-4">
+        <div class="flex items-center justify-between gap-2">
+          <div class="flex items-center gap-3">
+            <span class="font-tabular flex h-11 w-11 items-center justify-center rounded-md bg-[var(--ink-primary)] text-base font-bold text-[var(--bg-canvas)]">
+              L{lane.laneNumber}
+            </span>
+            <div>
+              <h1 class="text-lg font-semibold leading-tight text-[var(--ink-primary)]">
+                {lane.participantName}
+                {lane.bibNumber != null && (
+                  <span class="font-tabular ml-2 text-sm font-normal text-[var(--ink-muted)]">
+                    #{lane.bibNumber}
+                  </span>
+                )}
+              </h1>
+              <div class="text-xs text-[var(--ink-secondary)]">
+                H{heat.heatNumber} · E{heat.eventNumber} {heat.workoutName} · {heat.divisionName}
+              </div>
+            </div>
+          </div>
+
+          <button
+            type="button"
+            onClick={onBackToLane}
+            class="btn-tactile h-9 rounded-md border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-3 text-xs font-semibold text-[var(--ink-primary)]"
+          >
+            {t(locale, 'openLane')}
+          </button>
+        </div>
+
+        {/* Multi-Block Tabs (1A / 1B / 1C...) */}
+        {scoredBlocks.length > 1 && (
+          <div class="mt-3 flex flex-wrap gap-1.5 border-t border-[var(--border-hairline)] pt-3">
+            {scoredBlocks.map((b, idx) => {
+              const lbl = b.scoreLabel || b.name || `B${idx + 1}`;
+              const done = Boolean(submittedReceipt[b.id] || existingByBlock[b.id]);
+              return (
+                <button
+                  key={b.id}
+                  type="button"
+                  onClick={() => setActiveBlockIdx(idx)}
+                  class={`btn-tactile font-tabular flex h-9 items-center gap-1.5 rounded-md border px-3 text-xs font-bold ${
+                    idx === activeBlockIdx
+                      ? 'border-[var(--accent)] bg-[var(--accent)] text-[var(--accent-ink)]'
+                      : 'border-[var(--border-hairline)] bg-[var(--bg-recessed)] text-[var(--ink-secondary)]'
+                  }`}
+                >
+                  <span>{lbl}</span>
+                  {done && <IconCheck size={13} />}
+                </button>
+              );
+            })}
+          </div>
+        )}
+      </section>
+
+      {/* Submission Receipt Banner */}
+      {receipt && (
+        <section
+          class={`rounded-lg border p-4 ${
+            receipt.status === 'synced'
+              ? 'border-[var(--signal-live)] bg-[var(--signal-live-soft)] text-[var(--signal-live)]'
+              : 'border-[var(--signal-warn)] bg-[var(--signal-warn-soft)] text-[var(--signal-warn)]'
+          }`}
+        >
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <div class="flex items-center gap-1.5 text-xs font-bold uppercase">
+                <IconCheck size={15} />
+                <span>
+                  {receipt.status === 'synced'
+                    ? t(locale, 'scoreSubmitted')
+                    : t(locale, 'scoreQueuedOffline')}
+                </span>
+              </div>
+              <div class="font-tabular mt-1 text-xl font-bold text-[var(--ink-primary)]">
+                {blockLabel}: {receipt.display}
+              </div>
+              {receipt.confirmed && (
+                <div class="text-xs font-medium">{t(locale, 'scoreConfirmed')}</div>
+              )}
+            </div>
+
+            {nextLockedHeat && onGoNextLockedHeat && (
+              <button
+                type="button"
+                onClick={() =>
+                  onGoNextLockedHeat(nextLockedHeat.heatId, nextLockedHeat.laneNumber)
+                }
+                class="btn-tactile flex h-10 items-center gap-1.5 rounded-md bg-[var(--accent)] px-4 text-xs font-bold text-[var(--accent-ink)]"
+              >
+                <span>
+                  {t(locale, 'nextHeatOnLane')} {nextLockedHeat.laneNumber} (H
+                  {nextLockedHeat.heatNumber})
+                </span>
+                <IconChevronRight size={15} />
+              </button>
+            )}
+          </div>
+        </section>
+      )}
+
+      {/* Official Score Form */}
+      <section class="space-y-4 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-4">
+        <div class="flex items-center justify-between border-b border-[var(--border-hairline)] pb-3">
+          <div>
+            <div class="font-tabular text-xs font-bold tracking-wider uppercase text-[var(--accent)]">
+              {blockLabel} · {activeBlock.blockType} ({scoreType})
+            </div>
+            <div class="font-tabular mt-0.5 text-2xl font-bold text-[var(--ink-primary)]">
+              {summaryPreview}
+            </div>
+          </div>
+          {existingScore && (
+            <span class="font-tabular rounded-sm border border-[var(--border-strong)] bg-[var(--bg-recessed)] px-2 py-1 text-[11px] font-bold text-[var(--ink-secondary)]">
+              {existingScore.status}
+            </span>
+          )}
+        </div>
+
+        {/* Outcome selector */}
+        <div>
+          <label class="block text-xs font-semibold uppercase text-[var(--ink-muted)]">
+            {t(locale, 'outcome')}
+          </label>
+          <div class="mt-1.5 grid grid-cols-3 gap-1.5 sm:grid-cols-6">
+            {(['COMPLETED', 'CAPPED', 'DNS', 'DNF', 'WD', 'DQ'] as ScoreOutcome[]).map((oc) => (
+              <button
+                key={oc}
+                type="button"
+                onClick={() => updateDraft({ outcome: oc })}
+                class={`btn-tactile font-tabular h-9 rounded-md border text-xs font-bold ${
+                  draft.outcome === oc
+                    ? 'border-[var(--ink-primary)] bg-[var(--ink-primary)] text-[var(--bg-canvas)]'
+                    : 'border-[var(--border-hairline)] bg-[var(--bg-recessed)] text-[var(--ink-secondary)]'
+                }`}
+              >
+                {oc}
+              </button>
+            ))}
+          </div>
+        </div>
+
+        {/* Primary Score Inputs */}
+        {!['DNS', 'DNF', 'WD', 'DQ'].includes(draft.outcome) && (
+          <div class="grid grid-cols-1 gap-3 sm:grid-cols-2">
+            {scoreType === 'TIME' && draft.outcome === 'COMPLETED' && (
+              <div>
+                <label class="block text-xs font-semibold uppercase text-[var(--ink-secondary)]">
+                  {t(locale, 'finalTime')}
+                </label>
+                <input
+                  type="text"
+                  inputMode="decimal"
+                  value={draft.timeText}
+                  onInput={(e) => updateDraft({ timeText: (e.target as HTMLInputElement).value })}
+                  placeholder="04:32.50"
+                  class="font-tabular mt-1 h-11 w-full rounded-md border border-[var(--border-strong)] bg-[var(--bg-recessed)] px-3 text-base font-bold"
+                />
+              </div>
+            )}
+
+            {(scoreType === 'REPS' || (scoreType === 'TIME' && draft.outcome === 'CAPPED')) && (
+              <div>
+                <label class="block text-xs font-semibold uppercase text-[var(--ink-secondary)]">
+                  {t(locale, 'finalReps')}
+                </label>
+                <input
+                  type="number"
+                  min={0}
+                  inputMode="numeric"
+                  value={draft.repsText}
+                  onInput={(e) => updateDraft({ repsText: (e.target as HTMLInputElement).value })}
+                  class="font-tabular mt-1 h-11 w-full rounded-md border border-[var(--border-strong)] bg-[var(--bg-recessed)] px-3 text-base font-bold"
+                />
+              </div>
+            )}
+
+            {scoreType !== 'TIME' && scoreType !== 'REPS' && (
+              <div>
+                <label class="block text-xs font-semibold uppercase text-[var(--ink-secondary)]">
+                  {t(locale, 'finalValue')} ({unitLabel})
+                </label>
+                <input
+                  type="number"
+                  step="any"
+                  min={0}
+                  inputMode="decimal"
+                  value={draft.numericText}
+                  onInput={(e) =>
+                    updateDraft({ numericText: (e.target as HTMLInputElement).value })
+                  }
+                  class="font-tabular mt-1 h-11 w-full rounded-md border border-[var(--border-strong)] bg-[var(--bg-recessed)] px-3 text-base font-bold"
+                />
+              </div>
+            )}
+
+            {(activeBlock.tiebreakEnabled || draft.tiebreakText) && (
+              <div>
+                <label class="block text-xs font-semibold uppercase text-[var(--ink-secondary)]">
+                  {activeBlock.tiebreakLabel || t(locale, 'tiebreakTime')}
+                </label>
+                <input
+                  type="text"
+                  inputMode="decimal"
+                  value={draft.tiebreakText}
+                  onInput={(e) =>
+                    updateDraft({ tiebreakText: (e.target as HTMLInputElement).value })
+                  }
+                  placeholder="02:45.00"
+                  class="font-tabular mt-1 h-11 w-full rounded-md border border-[var(--border-hairline)] bg-[var(--bg-recessed)] px-3 text-base font-semibold"
+                />
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* Penalties & No-Reps */}
+        <div class="grid grid-cols-3 gap-2.5">
+          <div>
+            <label class="block text-[11px] font-semibold uppercase text-[var(--ink-muted)]">
+              {t(locale, 'penaltyReps')}
+            </label>
+            <input
+              type="number"
+              min={0}
+              inputMode="numeric"
+              value={draft.penaltyRepsText}
+              onInput={(e) =>
+                updateDraft({ penaltyRepsText: (e.target as HTMLInputElement).value })
+              }
+              class="font-tabular mt-1 h-10 w-full rounded-md border border-[var(--border-hairline)] bg-[var(--bg-recessed)] px-2.5 text-sm font-semibold"
+            />
+          </div>
+          <div>
+            <label class="block text-[11px] font-semibold uppercase text-[var(--ink-muted)]">
+              {t(locale, 'penaltySeconds')}
+            </label>
+            <input
+              type="number"
+              min={0}
+              step="any"
+              inputMode="decimal"
+              value={draft.penaltySecondsText}
+              onInput={(e) =>
+                updateDraft({ penaltySecondsText: (e.target as HTMLInputElement).value })
+              }
+              class="font-tabular mt-1 h-10 w-full rounded-md border border-[var(--border-hairline)] bg-[var(--bg-recessed)] px-2.5 text-sm font-semibold"
+            />
+          </div>
+          <div>
+            <label class="block text-[11px] font-semibold uppercase text-[var(--ink-muted)]">
+              {t(locale, 'noRep')}
+            </label>
+            <input
+              type="number"
+              min={0}
+              inputMode="numeric"
+              value={draft.noRepText}
+              onInput={(e) => updateDraft({ noRepText: (e.target as HTMLInputElement).value })}
+              class="font-tabular mt-1 h-10 w-full rounded-md border border-[var(--border-hairline)] bg-[var(--bg-recessed)] px-2.5 text-sm font-semibold"
+            />
+          </div>
+        </div>
+
+        {/* Notes */}
+        <div>
+          <label class="block text-xs font-semibold uppercase text-[var(--ink-muted)]">
+            {t(locale, 'notes')}
+          </label>
+          <textarea
+            rows={2}
+            value={draft.notes}
+            onInput={(e) => updateDraft({ notes: (e.target as HTMLTextAreaElement).value })}
+            placeholder={t(locale, 'notesPlaceholder')}
+            class="mt-1 w-full resize-y rounded-md border border-[var(--border-hairline)] bg-[var(--bg-recessed)] px-3 py-2 text-sm text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)]"
+          />
+        </div>
+
+        {errorMsg && (
+          <div
+            role="alert"
+            class="rounded-md border border-[var(--signal-danger)] bg-[var(--signal-danger-soft)] px-3 py-2 text-xs font-medium text-[var(--signal-danger)]"
+          >
+            {errorMsg}
+          </div>
+        )}
+
+        {/* Submit Actions */}
+        <div class="flex flex-col gap-2 pt-1 sm:flex-row">
+          <button
+            type="button"
+            disabled={submitting}
+            onClick={() => {
+              const check = buildPayload(null);
+              if (typeof check === 'string') {
+                setErrorMsg(check);
+                return;
+              }
+              setErrorMsg(null);
+              setPinError(null);
+              setAthletePin('');
+              setPinModalOpen(true);
+            }}
+            class="btn-tactile flex h-12 flex-1 items-center justify-center gap-2 rounded-md bg-[var(--accent)] px-4 text-sm font-bold text-[var(--accent-ink)] disabled:opacity-60"
+          >
+            <IconShield size={17} />
+            <span>{t(locale, 'handToAthlete')}</span>
+          </button>
+
+          <button
+            type="button"
+            disabled={submitting}
+            onClick={() => submitWithPin(null)}
+            class="btn-tactile flex h-12 items-center justify-center rounded-md border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-4 text-sm font-semibold text-[var(--ink-primary)] disabled:opacity-60"
+          >
+            {eventConfig?.requireAthleteConfirmation === false
+              ? t(locale, 'submitScore')
+              : t(locale, 'submitWithoutPin')}
+          </button>
+        </div>
+      </section>
+
+      {/* Isolated "Pass to Athlete" PIN Confirmation Modal (closedBy="none" locks judge UI behind) */}
+      <NativeDialog
+        open={pinModalOpen}
+        onClose={() => setPinModalOpen(false)}
+        titleId="athlete-pin-title"
+        variant="fullscreen"
+        closedBy="none"
+      >
+        <div class="flex h-full flex-col justify-between p-5">
+          <div>
+            <div class="flex items-center justify-between border-b border-[var(--border-hairline)] pb-3">
+              <div class="flex items-center gap-2 text-xs font-bold tracking-wider uppercase text-[var(--accent)]">
+                <IconLock size={14} />
+                <span>{t(locale, 'athletePinTitle')}</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setPinModalOpen(false)}
+                class="btn-tactile h-8 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-recessed)] px-2.5 text-xs font-semibold text-[var(--ink-secondary)]"
+              >
+                {t(locale, 'exitAthleteMode')}
+              </button>
+            </div>
+
+            <div class="mt-4 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-recessed)] p-4 text-center">
+              <div class="text-xs font-semibold uppercase text-[var(--ink-muted)]">
+                {lane.participantName} {lane.bibNumber != null ? `· #${lane.bibNumber}` : ''}
+              </div>
+              <div class="mt-0.5 text-xs text-[var(--ink-secondary)]">
+                E{heat.eventNumber} · {heat.workoutName} ({blockLabel})
+              </div>
+              <div class="font-tabular mt-2 text-4xl font-bold tracking-tight text-[var(--ink-primary)]">
+                {summaryPreview}
+              </div>
+              <div class="mt-1.5 flex flex-wrap justify-center gap-3 text-xs text-[var(--ink-secondary)]">
+                {draft.tiebreakText && <span class="font-tabular">TB {draft.tiebreakText}</span>}
+                {Number(draft.penaltyRepsText) > 0 && (
+                  <span class="font-tabular text-[var(--signal-danger)]">
+                    -{draft.penaltyRepsText} penalty reps
+                  </span>
+                )}
+                {Number(draft.penaltySecondsText) > 0 && (
+                  <span class="font-tabular text-[var(--signal-danger)]">
+                    +{draft.penaltySecondsText}s penalty
+                  </span>
+                )}
+              </div>
+            </div>
+
+            <p class="mt-3 text-center text-xs text-[var(--ink-secondary)]">
+              {t(locale, 'athletePinSubtitle')}
+            </p>
+
+            {!isOnline && (
+              <div class="mt-2 rounded-md border border-[var(--signal-warn)] bg-[var(--signal-warn-soft)] px-3 py-2 text-center text-xs font-medium text-[var(--signal-warn)]">
+                {t(locale, 'athletePinQueued')}
+              </div>
+            )}
+
+            {/* 4-digit PIN slots */}
+            <div class="mt-4 flex justify-center gap-3">
+              {[0, 1, 2, 3].map((i) => {
+                const filled = i < athletePin.length;
+                return (
+                  <div
+                    key={i}
+                    class={`font-tabular flex h-14 w-13 items-center justify-center rounded-md border-2 text-2xl font-bold ${
+                      filled
+                        ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--ink-primary)]'
+                        : 'border-[var(--border-strong)] bg-[var(--bg-recessed)] text-[var(--ink-muted)]'
+                    }`}
+                  >
+                    {filled ? '●' : ''}
+                  </div>
+                );
+              })}
+            </div>
+
+            {pinError && (
+              <div
+                role="alert"
+                class="mt-3 rounded-md border border-[var(--signal-danger)] bg-[var(--signal-danger-soft)] px-3 py-2 text-center text-xs font-medium text-[var(--signal-danger)]"
+              >
+                {pinError}
+              </div>
+            )}
+
+            {/* Touch-friendly 0-9 Numeric Keypad */}
+            <div class="mx-auto mt-4 grid max-w-xs grid-cols-3 gap-2">
+              {['1', '2', '3', '4', '5', '6', '7', '8', '9', 'CLR', '0', '⌫'].map((key) => (
+                <button
+                  key={key}
+                  type="button"
+                  onClick={() => {
+                    setPinError(null);
+                    if (key === 'CLR') {
+                      setAthletePin('');
+                    } else if (key === '⌫') {
+                      setAthletePin((p) => p.slice(0, -1));
+                    } else if (athletePin.length < 4) {
+                      setAthletePin((p) => p + key);
+                    }
+                  }}
+                  class="pad-key font-tabular flex h-14 items-center justify-center rounded-md border border-[var(--border-strong)] bg-[var(--bg-elevated)] text-xl font-bold text-[var(--ink-primary)]"
+                >
+                  {key}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div class="mt-5 space-y-2">
+            <button
+              type="button"
+              disabled={athletePin.length !== 4 || submitting}
+              onClick={() => submitWithPin(athletePin)}
+              class="btn-tactile flex h-13 w-full items-center justify-center gap-2 rounded-md bg-[var(--signal-live)] text-base font-bold text-[var(--signal-live-ink)] disabled:opacity-45"
+            >
+              <IconCheck size={18} />
+              <span>{t(locale, 'confirmAndSubmit')}</span>
+            </button>
+            <div class="text-center text-[11px] text-[var(--ink-muted)]">
+              {t(locale, 'judgeLockNote')}
+            </div>
+          </div>
+        </div>
+      </NativeDialog>
+    </main>
+  );
+}
