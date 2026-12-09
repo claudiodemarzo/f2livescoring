@@ -68,7 +68,18 @@ npm --prefix frontend run dev
 
 ### 2. Docker Compose (PostgreSQL + Backend + Judge Terminal PWA)
 ```bash
+# Build from source:
 docker compose up --build
+
+# Or run directly from pre-built multi-arch GHCR images (amd64 / arm64):
+docker compose -f docker-compose.ghcr.yml up -d
+# Use F2_IMAGE_TAG=edge for the latest rolling build from master
+```
+
+### 3. Pre-Built Standalone Fat JAR (Zero Build Toolchain)
+Download `f2livescoring-<version>.jar` (or the rolling `f2livescoring-edge.jar`) from **GitHub Releases** — it already embeds the Judge Terminal PWA and H2 database:
+```bash
+java -jar f2livescoring-edge.jar
 ```
 
 ---
@@ -108,8 +119,40 @@ Connect to `/ws` (or SockJS `/ws-sockjs`) with optional STOMP `CONNECT` header `
 ## Running Tests
 
 ```bash
-mvn test
+# Backend unit, security, STOMP WebSocket, stress & E2E tests (H2)
+./mvnw test
+
+# Frontend unit tests (Vitest) & TypeScript typecheck
+npm --prefix frontend test
+npm --prefix frontend exec tsc -- --noEmit
 ```
+
+---
+
+## Building Artifacts & CI/CD
+
+### Local Unified Artifact Builder
+Build the executable fat JAR (with embedded Judge Terminal PWA + `META-INF/build-info.properties`), standalone PWA tarball, `SHA256SUMS.txt`, and `build-manifest.json` into `dist/`:
+
+```bash
+# Full build + tests + runtime smoke test
+./scripts/build-artifacts.sh --smoke-test
+
+# Auto-rebuild artifacts continuously whenever backend or frontend sources change
+./scripts/build-artifacts.sh --watch --skip-tests
+
+# Versioned build including local Docker image
+./scripts/build-artifacts.sh --version 1.0.0 --smoke-test --docker
+```
+
+### Automated GitHub Actions Pipelines
+- **CI (`.github/workflows/ci.yml`)**: Runs on pushes and PRs to `master` — frontend typecheck/Vitest/PWA build, full backend test suite on H2, Flyway `V1..V8` + E2E verification against real PostgreSQL 16, fat JAR runtime smoke test, and Docker container smoke test.
+- **Auto-Build Artifacts (`.github/workflows/artifacts.yml`)**: Automatically triggers after every successful `CI` run on `master` (or manually via `workflow_dispatch`) — builds, smoke-tests, and publishes:
+  - Rolling `edge` GitHub Pre-Release (`f2livescoring-edge.jar`, `f2livescoring-frontend-edge.tar.gz`, `docker-compose.ghcr.yml`, `SHA256SUMS.txt`, `build-manifest.json`)
+  - Multi-arch Docker image (`linux/amd64`, `linux/arm64`) to `ghcr.io/claudiodemarzo/f2livescoring:edge` and `:sha-<short>`
+  - SLSA build provenance attestations
+- **Versioned Releases (`.github/workflows/release.yml`)**: Triggered by pushing a SemVer tag (e.g. `git tag v1.0.0 && git push origin v1.0.0`) — gates on full H2, PostgreSQL 16, and frontend tests, then publishes versioned GitHub Release assets, multi-arch GHCR tags (`1.0.0`, `1.0`, `1`, `latest`), checksums, and provenance attestations.
+- **Security & Dependencies (`.github/workflows/security.yml`, `.github/dependabot.yml`)**: Secret scanning, Trivy dependency/Dockerfile vulnerability & misconfiguration scans, frontend production `npm audit`, and weekly grouped Dependabot updates.
 
 ## License
 
