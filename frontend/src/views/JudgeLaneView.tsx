@@ -299,7 +299,10 @@ export function JudgeLaneView({
         e.preventDefault();
         if (guided.scoreType === 'WEIGHT') handleGoodLift();
         else handleRepDelta(1);
-      } else if (e.key === 'n' || e.key === 'N') {
+      } else if (e.key === '-' || e.key === 'Backspace') {
+        e.preventDefault();
+        if (guided.scoreType !== 'WEIGHT') handleRepDelta(-1);
+      } else if (prefs.trackNoReps && (e.key === 'n' || e.key === 'N')) {
         e.preventDefault();
         handleNoRep();
       } else if (e.key === 'z' || e.key === 'Z') {
@@ -636,15 +639,17 @@ export function JudgeLaneView({
                     {t(locale, 'totalReps')}:{' '}
                     <span class="font-bold text-[var(--ink-primary)]">{cursor.currentReps}</span>
                   </div>
-                  <div
-                    class={`font-tabular text-xs font-semibold ${
-                      cursor.noRepCount > 0
-                        ? 'text-[var(--signal-danger)]'
-                        : 'text-[var(--ink-muted)]'
-                    }`}
-                  >
-                    {t(locale, 'noRep')}: {cursor.noRepCount}
-                  </div>
+                  {(prefs.trackNoReps || cursor.noRepCount > 0) && (
+                    <div
+                      class={`font-tabular text-xs font-semibold ${
+                        cursor.noRepCount > 0
+                          ? 'text-[var(--signal-danger)]'
+                          : 'text-[var(--ink-muted)]'
+                      }`}
+                    >
+                      {t(locale, 'noRep')}: {cursor.noRepCount}
+                    </div>
+                  )}
                   {cursor.lastTiebreakSeconds != null && (
                     <div class="font-tabular text-xs font-semibold text-[var(--signal-info)]">
                       TB {formatSeconds(cursor.lastTiebreakSeconds, true)}
@@ -819,7 +824,7 @@ export function JudgeLaneView({
                 ))}
               </div>
 
-              <div class="grid flex-1 grid-cols-2 gap-2.5">
+              <div class={`grid flex-1 gap-2.5 ${prefs.trackNoReps ? 'grid-cols-2' : 'grid-cols-1'}`}>
                 <button
                   type="button"
                   disabled={!judgingUnlocked}
@@ -831,19 +836,21 @@ export function JudgeLaneView({
                     {t(locale, 'goodLift')}
                   </span>
                 </button>
-                <button
-                  type="button"
-                  disabled={!judgingUnlocked}
-                  onClick={handleNoRep}
-                  class="pad-key flex min-h-28 flex-col items-center justify-center rounded-lg border-2 border-[var(--signal-danger)] bg-[var(--signal-danger-soft)] text-[var(--signal-danger)] disabled:opacity-40"
-                >
-                  <span class="font-tabular text-lg font-bold tracking-wide">
-                    {t(locale, 'noLift')}
-                  </span>
-                  <span class="font-tabular mt-0.5 text-xs font-semibold">
-                    {cursor.noRepCount}
-                  </span>
-                </button>
+                {prefs.trackNoReps && (
+                  <button
+                    type="button"
+                    disabled={!judgingUnlocked}
+                    onClick={handleNoRep}
+                    class="pad-key flex min-h-28 flex-col items-center justify-center rounded-lg border-2 border-[var(--signal-danger)] bg-[var(--signal-danger-soft)] text-[var(--signal-danger)] disabled:opacity-40"
+                  >
+                    <span class="font-tabular text-lg font-bold tracking-wide">
+                      {t(locale, 'noLift')}
+                    </span>
+                    <span class="font-tabular mt-0.5 text-xs font-semibold">
+                      {cursor.noRepCount}
+                    </span>
+                  </button>
+                )}
               </div>
             </div>
           ) : (
@@ -880,17 +887,28 @@ export function JudgeLaneView({
                     </button>
                   </div>
 
-                  <button
-                    type="button"
-                    disabled={!judgingUnlocked}
-                    onClick={handleNoRep}
-                    class="pad-key flex min-h-18 flex-1 flex-col items-center justify-center rounded-lg border-2 border-[var(--signal-danger)] bg-[var(--signal-danger-soft)] px-2 text-[var(--signal-danger)] disabled:opacity-40"
-                  >
-                    <span class="font-tabular text-base font-bold tracking-wider">
-                      {t(locale, 'noRep')}
-                    </span>
-                    <span class="font-tabular text-xs font-semibold">{cursor.noRepCount}</span>
-                  </button>
+                  {prefs.trackNoReps ? (
+                    <button
+                      type="button"
+                      disabled={!judgingUnlocked}
+                      onClick={handleNoRep}
+                      class="pad-key flex min-h-18 flex-1 flex-col items-center justify-center rounded-lg border-2 border-[var(--signal-danger)] bg-[var(--signal-danger-soft)] px-2 text-[var(--signal-danger)] disabled:opacity-40"
+                    >
+                      <span class="font-tabular text-base font-bold tracking-wider">
+                        {t(locale, 'noRep')}
+                      </span>
+                      <span class="font-tabular text-xs font-semibold">{cursor.noRepCount}</span>
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      disabled={!judgingUnlocked || cursor.currentReps <= 0}
+                      onClick={() => handleRepDelta(-1)}
+                      class="pad-key font-tabular flex min-h-18 flex-1 items-center justify-center rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] text-2xl font-bold text-[var(--ink-primary)] disabled:opacity-35"
+                    >
+                      -1
+                    </button>
+                  )}
 
                   <button
                     type="button"

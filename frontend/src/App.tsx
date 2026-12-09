@@ -703,6 +703,7 @@ export function App() {
           allHeats={heats}
           workout={activeWorkout}
           clockOffsetMs={clockOffsetMs}
+          trackNoReps={prefs.trackNoReps}
           api={api}
           onHeatUpdated={mergeHeatFromServer}
           onHeatsUpdated={(list) => list.forEach(mergeHeatFromServer)}
@@ -722,6 +723,7 @@ export function App() {
           eventConfig={eventConfig}
           session={session}
           liveCursor={activeCursor}
+          trackNoReps={prefs.trackNoReps}
           isOnline={isBrowserOnline}
           api={api}
           nextLockedHeat={nextLockedHeat}

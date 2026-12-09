@@ -492,6 +492,7 @@ export function SettingsDrawer({
         <div class="space-y-3 border-t border-[var(--border-hairline)] pt-4">
           {(
             [
+              ['trackNoReps', t(locale, 'trackNoRepsLabel'), t(locale, 'trackNoRepsDesc')],
               ['leftHanded', t(locale, 'leftHandedLabel'), t(locale, 'leftHandedDesc')],
               ['hapticsEnabled', t(locale, 'hapticsLabel'), t(locale, 'hapticsDesc')],
               ['audioEnabled', t(locale, 'audioLabel'), t(locale, 'audioDesc')],
@@ -524,7 +525,7 @@ export function SettingsDrawer({
             {t(locale, 'keyboardLabel')}
           </div>
           <div class="font-tabular mt-1 text-xs text-[var(--ink-muted)]">
-            {t(locale, 'keyboardDesc')}
+            {prefs.trackNoReps ? t(locale, 'keyboardDescWithNoRep') : t(locale, 'keyboardDesc')}
           </div>
         </div>
 

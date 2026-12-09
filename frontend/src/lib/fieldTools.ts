@@ -9,6 +9,7 @@ export interface TerminalPreferences {
   hapticsEnabled: boolean;
   audioEnabled: boolean;
   wakeLockEnabled: boolean;
+  trackNoReps: boolean;
   laneLock: LaneLockConfig | null;
 }
 
@@ -19,6 +20,7 @@ const DEFAULT_PREFS: TerminalPreferences = {
   hapticsEnabled: true,
   audioEnabled: false,
   wakeLockEnabled: true,
+  trackNoReps: false,
   laneLock: null,
 };
 
@@ -32,6 +34,7 @@ export function loadPreferences(): TerminalPreferences {
       hapticsEnabled: parsed.hapticsEnabled ?? true,
       audioEnabled: Boolean(parsed.audioEnabled),
       wakeLockEnabled: parsed.wakeLockEnabled ?? true,
+      trackNoReps: Boolean(parsed.trackNoReps),
       laneLock: parsed.laneLock && typeof parsed.laneLock.arenaId === 'number' ? parsed.laneLock : null,
     };
   } catch {

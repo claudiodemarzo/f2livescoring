@@ -26,6 +26,7 @@ interface ScorecardViewProps {
   eventConfig: EventConfigResponse | null;
   session: SessionConfig;
   liveCursor: LaneLiveCursor;
+  trackNoReps: boolean;
   isOnline: boolean;
   api: F2ApiClient;
   nextLockedHeat: { heatId: number; heatNumber: number; laneNumber: number } | null;
@@ -122,6 +123,7 @@ export function ScorecardView({
   eventConfig,
   session,
   liveCursor,
+  trackNoReps,
   isOnline,
   api,
   nextLockedHeat,
@@ -555,53 +557,60 @@ export function ScorecardView({
           </div>
         )}
 
-        {/* Penalties & No-Reps */}
-        <div class="grid grid-cols-3 gap-2.5">
-          <div>
-            <label class="block text-[11px] font-semibold uppercase text-[var(--ink-muted)]">
-              {t(locale, 'penaltyReps')}
-            </label>
-            <input
-              type="number"
-              min={0}
-              inputMode="numeric"
-              value={draft.penaltyRepsText}
-              onInput={(e) =>
-                updateDraft({ penaltyRepsText: (e.target as HTMLInputElement).value })
-              }
-              class="font-tabular mt-1 h-10 w-full rounded-md border border-[var(--border-hairline)] bg-[var(--bg-recessed)] px-2.5 text-sm font-semibold"
-            />
-          </div>
-          <div>
-            <label class="block text-[11px] font-semibold uppercase text-[var(--ink-muted)]">
-              {t(locale, 'penaltySeconds')}
-            </label>
-            <input
-              type="number"
-              min={0}
-              step="any"
-              inputMode="decimal"
-              value={draft.penaltySecondsText}
-              onInput={(e) =>
-                updateDraft({ penaltySecondsText: (e.target as HTMLInputElement).value })
-              }
-              class="font-tabular mt-1 h-10 w-full rounded-md border border-[var(--border-hairline)] bg-[var(--bg-recessed)] px-2.5 text-sm font-semibold"
-            />
-          </div>
-          <div>
-            <label class="block text-[11px] font-semibold uppercase text-[var(--ink-muted)]">
-              {t(locale, 'noRep')}
-            </label>
-            <input
-              type="number"
-              min={0}
-              inputMode="numeric"
-              value={draft.noRepText}
-              onInput={(e) => updateDraft({ noRepText: (e.target as HTMLInputElement).value })}
-              class="font-tabular mt-1 h-10 w-full rounded-md border border-[var(--border-hairline)] bg-[var(--bg-recessed)] px-2.5 text-sm font-semibold"
-            />
-          </div>
-        </div>
+        {/* Penalties & optional No-Reps */}
+        {(() => {
+          const showNoRepField = trackNoReps || Number(draft.noRepText) > 0;
+          return (
+            <div class={`grid gap-2.5 ${showNoRepField ? 'grid-cols-3' : 'grid-cols-2'}`}>
+              <div>
+                <label class="block text-[11px] font-semibold uppercase text-[var(--ink-muted)]">
+                  {t(locale, 'penaltyReps')}
+                </label>
+                <input
+                  type="number"
+                  min={0}
+                  inputMode="numeric"
+                  value={draft.penaltyRepsText}
+                  onInput={(e) =>
+                    updateDraft({ penaltyRepsText: (e.target as HTMLInputElement).value })
+                  }
+                  class="font-tabular mt-1 h-10 w-full rounded-md border border-[var(--border-hairline)] bg-[var(--bg-recessed)] px-2.5 text-sm font-semibold"
+                />
+              </div>
+              <div>
+                <label class="block text-[11px] font-semibold uppercase text-[var(--ink-muted)]">
+                  {t(locale, 'penaltySeconds')}
+                </label>
+                <input
+                  type="number"
+                  min={0}
+                  step="any"
+                  inputMode="decimal"
+                  value={draft.penaltySecondsText}
+                  onInput={(e) =>
+                    updateDraft({ penaltySecondsText: (e.target as HTMLInputElement).value })
+                  }
+                  class="font-tabular mt-1 h-10 w-full rounded-md border border-[var(--border-hairline)] bg-[var(--bg-recessed)] px-2.5 text-sm font-semibold"
+                />
+              </div>
+              {showNoRepField && (
+                <div>
+                  <label class="block text-[11px] font-semibold uppercase text-[var(--ink-muted)]">
+                    {t(locale, 'noRep')}
+                  </label>
+                  <input
+                    type="number"
+                    min={0}
+                    inputMode="numeric"
+                    value={draft.noRepText}
+                    onInput={(e) => updateDraft({ noRepText: (e.target as HTMLInputElement).value })}
+                    class="font-tabular mt-1 h-10 w-full rounded-md border border-[var(--border-hairline)] bg-[var(--bg-recessed)] px-2.5 text-sm font-semibold"
+                  />
+                </div>
+              )}
+            </div>
+          );
+        })()}
 
         {/* Notes */}
         <div>

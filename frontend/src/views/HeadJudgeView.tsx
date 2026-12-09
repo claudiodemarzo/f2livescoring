@@ -21,6 +21,7 @@ interface HeadJudgeViewProps {
   allHeats: HeatResponse[];
   workout: WorkoutResponse | null;
   clockOffsetMs: number;
+  trackNoReps: boolean;
   api: F2ApiClient;
   onHeatUpdated: (heat: HeatResponse) => void;
   onHeatsUpdated: (heats: HeatResponse[]) => void;
@@ -36,6 +37,7 @@ export function HeadJudgeView({
   allHeats,
   workout,
   clockOffsetMs,
+  trackNoReps,
   api,
   onHeatUpdated,
   onHeatsUpdated,
@@ -414,40 +416,49 @@ export function HeadJudgeView({
                   )}
                 </div>
 
-                {occupied && (
-                  <div class="mt-3 grid grid-cols-3 gap-2 border-y border-[var(--border-hairline)] py-2.5 text-center">
-                    <div>
-                      <div class="text-[10px] font-semibold uppercase text-[var(--ink-muted)]">
-                        {t(locale, 'reps')}
+                {occupied && (() => {
+                  const showNoRepCol = trackNoReps || lane.noRepCount > 0;
+                  return (
+                    <div
+                      class={`mt-3 grid gap-2 border-y border-[var(--border-hairline)] py-2.5 text-center ${
+                        showNoRepCol ? 'grid-cols-3' : 'grid-cols-2'
+                      }`}
+                    >
+                      <div>
+                        <div class="text-[10px] font-semibold uppercase text-[var(--ink-muted)]">
+                          {t(locale, 'reps')}
+                        </div>
+                        <div class="font-tabular text-xl font-bold text-[var(--ink-primary)]">
+                          {lane.currentReps}
+                        </div>
                       </div>
-                      <div class="font-tabular text-xl font-bold text-[var(--ink-primary)]">
-                        {lane.currentReps}
+                      <div>
+                        <div class="text-[10px] font-semibold uppercase text-[var(--ink-muted)]">
+                          {t(locale, 'round')}
+                        </div>
+                        <div class="font-tabular text-xl font-bold text-[var(--ink-secondary)]">
+                          R{lane.currentRound}
+                        </div>
                       </div>
+                      {showNoRepCol && (
+                        <div>
+                          <div class="text-[10px] font-semibold uppercase text-[var(--ink-muted)]">
+                            {t(locale, 'noRep')}
+                          </div>
+                          <div
+                            class={`font-tabular text-xl font-bold ${
+                              lane.noRepCount > 0
+                                ? 'text-[var(--signal-danger)]'
+                                : 'text-[var(--ink-muted)]'
+                            }`}
+                          >
+                            {lane.noRepCount}
+                          </div>
+                        </div>
+                      )}
                     </div>
-                    <div>
-                      <div class="text-[10px] font-semibold uppercase text-[var(--ink-muted)]">
-                        {t(locale, 'round')}
-                      </div>
-                      <div class="font-tabular text-xl font-bold text-[var(--ink-secondary)]">
-                        R{lane.currentRound}
-                      </div>
-                    </div>
-                    <div>
-                      <div class="text-[10px] font-semibold uppercase text-[var(--ink-muted)]">
-                        {t(locale, 'noRep')}
-                      </div>
-                      <div
-                        class={`font-tabular text-xl font-bold ${
-                          lane.noRepCount > 0
-                            ? 'text-[var(--signal-danger)]'
-                            : 'text-[var(--ink-muted)]'
-                        }`}
-                      >
-                        {lane.noRepCount}
-                      </div>
-                    </div>
-                  </div>
-                )}
+                  );
+                })()}
 
                 <div class="mt-2.5 flex items-center justify-between gap-2">
                   <span class="font-tabular text-xs font-semibold text-[var(--ink-secondary)]">
