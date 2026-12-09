@@ -1,0 +1,139 @@
+const DB_NAME = 'f2livescoring-judge-v1';
+const DB_VERSION = 1;
+const STORE_KV = 'kv';
+const STORE_OUTBOX = 'outbox';
+
+const memoryKv = new Map<string, unknown>();
+const memoryOutbox = new Map<string, unknown>();
+
+let dbPromise: Promise<IDBDatabase | null> | null = null;
+
+function openDb(): Promise<IDBDatabase | null> {
+  if (typeof indexedDB === 'undefined') {
+    return Promise.resolve(null);
+  }
+  if (!dbPromise) {
+    dbPromise = new Promise((resolve) => {
+      try {
+        const req = indexedDB.open(DB_NAME, DB_VERSION);
+        req.onupgradeneeded = () => {
+          const db = req.result;
+          if (!db.objectStoreNames.contains(STORE_KV)) {
+            db.createObjectStore(STORE_KV);
+          }
+          if (!db.objectStoreNames.contains(STORE_OUTBOX)) {
+            db.createObjectStore(STORE_OUTBOX, { keyPath: 'key' });
+          }
+        };
+        req.onsuccess = () => resolve(req.result);
+        req.onerror = () => resolve(null);
+      } catch {
+        resolve(null);
+      }
+    });
+  }
+  return dbPromise;
+}
+
+export async function kvGet<T>(key: string): Promise<T | null> {
+  const db = await openDb();
+  if (!db) {
+    return (memoryKv.get(key) as T | undefined) ?? null;
+  }
+  return new Promise((resolve) => {
+    try {
+      const tx = db.transaction(STORE_KV, 'readonly');
+      const req = tx.objectStore(STORE_KV).get(key);
+      req.onsuccess = () => resolve((req.result as T | undefined) ?? null);
+      req.onerror = () => resolve((memoryKv.get(key) as T | undefined) ?? null);
+    } catch {
+      resolve((memoryKv.get(key) as T | undefined) ?? null);
+    }
+  });
+}
+
+export async function kvSet<T>(key: string, value: T): Promise<void> {
+  memoryKv.set(key, value);
+  const db = await openDb();
+  if (!db) return;
+  return new Promise((resolve) => {
+    try {
+      const tx = db.transaction(STORE_KV, 'readwrite');
+      tx.objectStore(STORE_KV).put(value, key);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => resolve();
+    } catch {
+      resolve();
+    }
+  });
+}
+
+export async function kvDelete(key: string): Promise<void> {
+  memoryKv.delete(key);
+  const db = await openDb();
+  if (!db) return;
+  return new Promise((resolve) => {
+    try {
+      const tx = db.transaction(STORE_KV, 'readwrite');
+      tx.objectStore(STORE_KV).delete(key);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => resolve();
+    } catch {
+      resolve();
+    }
+  });
+}
+
+export async function outboxGetAll<T extends { key: string }>(): Promise<T[]> {
+  const db = await openDb();
+  if (!db) {
+    return Array.from(memoryOutbox.values()) as T[];
+  }
+  return new Promise((resolve) => {
+    try {
+      const tx = db.transaction(STORE_OUTBOX, 'readonly');
+      const req = tx.objectStore(STORE_OUTBOX).getAll();
+      req.onsuccess = () => resolve((req.result as T[]) ?? []);
+      req.onerror = () => resolve(Array.from(memoryOutbox.values()) as T[]);
+    } catch {
+      resolve(Array.from(memoryOutbox.values()) as T[]);
+    }
+  });
+}
+
+export async function outboxPut<T extends { key: string }>(item: T): Promise<void> {
+  memoryOutbox.set(item.key, item);
+  const db = await openDb();
+  if (!db) return;
+  return new Promise((resolve) => {
+    try {
+      const tx = db.transaction(STORE_OUTBOX, 'readwrite');
+      tx.objectStore(STORE_OUTBOX).put(item);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => resolve();
+    } catch {
+      resolve();
+    }
+  });
+}
+
+export async function outboxDelete(key: string): Promise<void> {
+  memoryOutbox.delete(key);
+  const db = await openDb();
+  if (!db) return;
+  return new Promise((resolve) => {
+    try {
+      const tx = db.transaction(STORE_OUTBOX, 'readwrite');
+      tx.objectStore(STORE_OUTBOX).delete(key);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => resolve();
+    } catch {
+      resolve();
+    }
+  });
+}
+
+export async function clearMemoryForTests(): Promise<void> {
+  memoryKv.clear();
+  memoryOutbox.clear();
+}

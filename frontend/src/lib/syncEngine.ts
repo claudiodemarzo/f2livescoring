@@ -1,0 +1,380 @@
+import type {
+  ArenaResponse,
+  EventConfigResponse,
+  HeatResponse,
+  JudgeNoteRequest,
+  JudgeNoteResponse,
+  JudgeResponse,
+  LiveLaneUpdateRequest,
+  ScoreResponse,
+  SubmitScoreRequest,
+  WorkoutResponse,
+} from '../types/api';
+import { ApiError, type F2ApiClient } from './api';
+import { kvGet, kvSet, outboxDelete, outboxGetAll, outboxPut } from './idb';
+
+export type OutboxKind = 'LIVE_UPDATE' | 'SUBMIT_SCORE' | 'JUDGE_NOTE';
+export type OutboxItemStatus = 'pending' | 'conflict';
+
+export interface LiveUpdateOutboxItem {
+  key: string; // coalesced: live:<heatId>:<laneNumber>
+  kind: 'LIVE_UPDATE';
+  heatId: number;
+  laneNumber: number;
+  label: string;
+  payload: LiveLaneUpdateRequest;
+  createdAt: string;
+  updatedAt: string;
+  attempts: number;
+  status: OutboxItemStatus;
+  lastError: string | null;
+  lastHttpStatus: number | null;
+}
+
+export interface SubmitScoreOutboxItem {
+  key: string; // coalesced: score:<participantId>:<workoutBlockId>
+  kind: 'SUBMIT_SCORE';
+  heatId: number | null;
+  laneNumber: number | null;
+  participantName: string;
+  workoutName: string;
+  scoreLabel: string;
+  summaryText: string;
+  payload: SubmitScoreRequest;
+  createdAt: string;
+  updatedAt: string;
+  attempts: number;
+  status: OutboxItemStatus;
+  lastError: string | null;
+  lastHttpStatus: number | null;
+}
+
+export interface JudgeNoteOutboxItem {
+  key: string; // unique: note:<timestamp>-<rand>
+  kind: 'JUDGE_NOTE';
+  label: string;
+  payload: JudgeNoteRequest;
+  createdAt: string;
+  updatedAt: string;
+  attempts: number;
+  status: OutboxItemStatus;
+  lastError: string | null;
+  lastHttpStatus: number | null;
+}
+
+export type OutboxItem = LiveUpdateOutboxItem | SubmitScoreOutboxItem | JudgeNoteOutboxItem;
+
+export interface CachedEventBundle {
+  eventConfig: EventConfigResponse | null;
+  arenas: ArenaResponse[];
+  workouts: WorkoutResponse[];
+  heats: HeatResponse[];
+  judges: JudgeResponse[];
+  judgeNotes: JudgeNoteResponse[];
+  lastSyncedAt: string | null;
+}
+
+export interface LocalReceiptRecord {
+  id: string;
+  savedAt: string;
+  synced: boolean;
+  participantName: string;
+  workoutName: string;
+  scoreLabel: string;
+  summaryText: string;
+  payload: Omit<SubmitScoreRequest, 'athletePin'> & { hadAthletePin: boolean };
+}
+
+const CACHE_KEY_BUNDLE = 'cache:event-bundle';
+const CACHE_KEY_RECEIPTS = 'cache:local-receipts';
+
+export async function loadCachedBundle(): Promise<CachedEventBundle> {
+  const bundle = await kvGet<CachedEventBundle>(CACHE_KEY_BUNDLE);
+  if (bundle) return bundle;
+  return {
+    eventConfig: null,
+    arenas: [],
+    workouts: [],
+    heats: [],
+    judges: [],
+    judgeNotes: [],
+    lastSyncedAt: null,
+  };
+}
+
+export async function saveCachedBundle(bundle: CachedEventBundle): Promise<void> {
+  await kvSet(CACHE_KEY_BUNDLE, bundle);
+}
+
+export async function loadLocalReceipts(): Promise<LocalReceiptRecord[]> {
+  return (await kvGet<LocalReceiptRecord[]>(CACHE_KEY_RECEIPTS)) ?? [];
+}
+
+export async function recordLocalReceipt(
+  receipt: Omit<LocalReceiptRecord, 'id' | 'savedAt'>
+): Promise<LocalReceiptRecord[]> {
+  const existing = await loadLocalReceipts();
+  const id = `${receipt.payload.participantId}:${receipt.payload.workoutBlockId}`;
+  const next: LocalReceiptRecord = {
+    ...receipt,
+    id,
+    savedAt: new Date().toISOString(),
+  };
+  const filtered = existing.filter((r) => r.id !== id);
+  const updated = [next, ...filtered].slice(0, 200);
+  await kvSet(CACHE_KEY_RECEIPTS, updated);
+  return updated;
+}
+
+/**
+ * Coalesces live updates per (heatId, laneNumber) using absolute state snapshot
+ * so retries after offline periods are 100% idempotent and never duplicate reps.
+ */
+export async function enqueueLiveUpdate(
+  heatId: number,
+  laneNumber: number,
+  label: string,
+  payload: LiveLaneUpdateRequest
+): Promise<LiveUpdateOutboxItem> {
+  const key = `live:${heatId}:${laneNumber}`;
+  const now = new Date().toISOString();
+  const existing = (await outboxGetAll<OutboxItem>()).find((i) => i.key === key);
+  const item: LiveUpdateOutboxItem = {
+    key,
+    kind: 'LIVE_UPDATE',
+    heatId,
+    laneNumber,
+    label,
+    payload,
+    createdAt: existing?.createdAt ?? now,
+    updatedAt: now,
+    attempts: 0,
+    status: 'pending',
+    lastError: null,
+    lastHttpStatus: null,
+  };
+  await outboxPut(item);
+  return item;
+}
+
+export async function enqueueScoreSubmission(args: {
+  heatId: number | null;
+  laneNumber: number | null;
+  participantName: string;
+  workoutName: string;
+  scoreLabel: string;
+  summaryText: string;
+  payload: SubmitScoreRequest;
+}): Promise<SubmitScoreOutboxItem> {
+  const key = `score:${args.payload.participantId}:${args.payload.workoutBlockId}`;
+  const now = new Date().toISOString();
+  const item: SubmitScoreOutboxItem = {
+    key,
+    kind: 'SUBMIT_SCORE',
+    heatId: args.heatId,
+    laneNumber: args.laneNumber,
+    participantName: args.participantName,
+    workoutName: args.workoutName,
+    scoreLabel: args.scoreLabel,
+    summaryText: args.summaryText,
+    payload: args.payload,
+    createdAt: now,
+    updatedAt: now,
+    attempts: 0,
+    status: 'pending',
+    lastError: null,
+    lastHttpStatus: null,
+  };
+  await outboxPut(item);
+
+  const { athletePin, ...safePayload } = args.payload;
+  await recordLocalReceipt({
+    synced: false,
+    participantName: args.participantName,
+    workoutName: args.workoutName,
+    scoreLabel: args.scoreLabel,
+    summaryText: args.summaryText,
+    payload: { ...safePayload, hadAthletePin: Boolean(athletePin && athletePin.trim()) },
+  });
+
+  return item;
+}
+
+export async function enqueueJudgeNote(label: string, payload: JudgeNoteRequest): Promise<JudgeNoteOutboxItem> {
+  const now = new Date().toISOString();
+  const key = `note:${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+  const item: JudgeNoteOutboxItem = {
+    key,
+    kind: 'JUDGE_NOTE',
+    label,
+    payload,
+    createdAt: now,
+    updatedAt: now,
+    attempts: 0,
+    status: 'pending',
+    lastError: null,
+    lastHttpStatus: null,
+  };
+  await outboxPut(item);
+  return item;
+}
+
+export async function listOutbox(): Promise<OutboxItem[]> {
+  const all = await outboxGetAll<OutboxItem>();
+  return all.sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+}
+
+export async function removeOutboxItem(key: string): Promise<void> {
+  await outboxDelete(key);
+}
+
+export async function updateQueuedScorePinAndRetry(key: string, newPin: string | null): Promise<void> {
+  const all = await outboxGetAll<OutboxItem>();
+  const item = all.find((i) => i.key === key);
+  if (!item || item.kind !== 'SUBMIT_SCORE') return;
+  await outboxPut<SubmitScoreOutboxItem>({
+    ...item,
+    payload: {
+      ...item.payload,
+      athletePin: newPin && newPin.trim() ? newPin.trim() : undefined,
+    },
+    status: 'pending',
+    lastError: null,
+    lastHttpStatus: null,
+    updatedAt: new Date().toISOString(),
+  });
+}
+
+export async function markOutboxItemPending(key: string): Promise<void> {
+  const all = await outboxGetAll<OutboxItem>();
+  const item = all.find((i) => i.key === key);
+  if (!item) return;
+  await outboxPut({
+    ...item,
+    status: 'pending',
+    lastError: null,
+    lastHttpStatus: null,
+    updatedAt: new Date().toISOString(),
+  });
+}
+
+export interface FlushResult {
+  syncedCount: number;
+  remainingCount: number;
+  conflictCount: number;
+  updatedHeats: HeatResponse[];
+  submittedScores: ScoreResponse[];
+  postedNotes: JudgeNoteResponse[];
+}
+
+/**
+ * Drains pending outbox items sequentially.
+ * - 2xx: removes from outbox (and clears any queued athlete PIN from IDB).
+ * - Network error / 5xx: stops flush early and keeps items pending for next reconnect.
+ * - 400 / 403 / 404 / 409: isolates item as 'conflict' with server reason so other items still sync.
+ */
+export async function flushOutbox(
+  api: Pick<F2ApiClient, 'updateLaneLive' | 'submitScore' | 'postJudgeNote'>
+): Promise<FlushResult> {
+  const items = await listOutbox();
+  const updatedHeats: HeatResponse[] = [];
+  const submittedScores: ScoreResponse[] = [];
+  const postedNotes: JudgeNoteResponse[] = [];
+  let syncedCount = 0;
+
+  // Sync live updates first, then official scores, then judge notes
+  const orderWeight = (kind: OutboxKind) => (kind === 'LIVE_UPDATE' ? 0 : kind === 'SUBMIT_SCORE' ? 1 : 2);
+  const sorted = [...items].sort((a, b) => orderWeight(a.kind) - orderWeight(b.kind) || a.createdAt.localeCompare(b.createdAt));
+
+  for (const item of sorted) {
+    if (item.status === 'conflict') continue;
+
+    try {
+      if (item.kind === 'LIVE_UPDATE') {
+        const heat = await api.updateLaneLive(item.heatId, item.laneNumber, item.payload);
+        updatedHeats.push(heat);
+      } else if (item.kind === 'SUBMIT_SCORE') {
+        const score = await api.submitScore(item.payload);
+        submittedScores.push(score);
+        const { athletePin, ...safePayload } = item.payload;
+        await recordLocalReceipt({
+          synced: true,
+          participantName: item.participantName,
+          workoutName: item.workoutName,
+          scoreLabel: item.scoreLabel,
+          summaryText: score.formattedDisplay || item.summaryText,
+          payload: { ...safePayload, hadAthletePin: Boolean(athletePin && athletePin.trim()) },
+        });
+      } else {
+        const note = await api.postJudgeNote(item.payload);
+        postedNotes.push(note);
+      }
+      await outboxDelete(item.key);
+      syncedCount++;
+    } catch (err) {
+      if (err instanceof ApiError) {
+        if (err.isNetworkError || err.status >= 500 || err.status === 429) {
+          await outboxPut({
+            ...item,
+            attempts: item.attempts + 1,
+            lastError: err.message,
+            lastHttpStatus: err.status || null,
+            updatedAt: new Date().toISOString(),
+          });
+          // Network/server unreachable: stop trying remaining items this cycle
+          break;
+        }
+        // Client/business conflict (e.g., 403 wrong athlete PIN, 409 locked score or heat not active)
+        await outboxPut({
+          ...item,
+          attempts: item.attempts + 1,
+          status: 'conflict',
+          lastError: err.message,
+          lastHttpStatus: err.status,
+          updatedAt: new Date().toISOString(),
+        });
+      } else {
+        break;
+      }
+    }
+  }
+
+  const remaining = await listOutbox();
+  return {
+    syncedCount,
+    remainingCount: remaining.length,
+    conflictCount: remaining.filter((i) => i.status === 'conflict').length,
+    updatedHeats,
+    submittedScores,
+    postedNotes,
+  };
+}
+
+/**
+ * Builds an emergency JSON backup containing all local receipts and queued items
+ * with athlete PINs explicitly redacted.
+ */
+export async function buildBackupExportJson(): Promise<string> {
+  const [outbox, receipts] = await Promise.all([listOutbox(), loadLocalReceipts()]);
+  const sanitizedOutbox = outbox.map((item) => {
+    if (item.kind === 'SUBMIT_SCORE') {
+      const { athletePin, ...rest } = item.payload;
+      return {
+        ...item,
+        payload: { ...rest, athletePinRedacted: Boolean(athletePin) },
+      };
+    }
+    return item;
+  });
+
+  return JSON.stringify(
+    {
+      exportedAt: new Date().toISOString(),
+      app: 'F2LiveScoring Judge Terminal',
+      pendingOutbox: sanitizedOutbox,
+      localReceipts: receipts,
+    },
+    null,
+    2
+  );
+}

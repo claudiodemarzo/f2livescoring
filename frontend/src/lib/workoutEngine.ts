@@ -1,0 +1,288 @@
+import type {
+  LaneLiveStatus,
+  ScoreType,
+  Unit,
+  WorkoutBlockResponse,
+  WorkoutMovementResponse,
+  WorkoutResponse,
+} from '../types/api';
+
+export interface LaneLiveCursor {
+  liveStatus: LaneLiveStatus;
+  currentBlockIndex: number;
+  currentRound: number;
+  currentMovementIndex: number;
+  currentReps: number;
+  noRepCount: number;
+  currentWeight: number | null;
+  lastTiebreakSeconds: number | null;
+  finishTimeSeconds: number | null;
+}
+
+export interface GuidedMovementSnapshot {
+  isGuided: boolean;
+  scoreType: ScoreType;
+  block: WorkoutBlockResponse | null;
+  movements: WorkoutMovementResponse[];
+  currentMovement: WorkoutMovementResponse | null;
+  nextMovement: WorkoutMovementResponse | null;
+  currentRound: number;
+  totalRounds: number | null;
+  repsInCurrentMovement: number;
+  targetRepsForCurrentMovement: number | null;
+  repsPerRound: number;
+  targetTotalReps: number | null;
+  blockCompleted: boolean;
+  progressRatio: number;
+  unitLabel: string;
+}
+
+export function resolveBlockScoreType(block: WorkoutBlockResponse | null | undefined): ScoreType {
+  if (!block) return 'REPS';
+  if (block.scoreType) return block.scoreType;
+  if (block.blockType === 'FOR_WEIGHT') return 'WEIGHT';
+  if (block.blockType === 'FOR_TIME') return 'TIME';
+  return 'REPS';
+}
+
+export function unitToShortLabel(unit: Unit | null | undefined, scoreType: ScoreType): string {
+  if (unit && unit !== 'NONE') {
+    switch (unit) {
+      case 'KG': return 'kg';
+      case 'LB': return 'lb';
+      case 'METERS': return 'm';
+      case 'FEET': return 'ft';
+      case 'SECONDS': return 's';
+      case 'CALORIES': return 'cal';
+      case 'WATTS': return 'W';
+      case 'REPS': return 'reps';
+    }
+  }
+  switch (scoreType) {
+    case 'WEIGHT': return 'kg';
+    case 'DISTANCE': return 'm';
+    case 'CALORIES': return 'cal';
+    case 'WATTS': return 'W';
+    case 'POINTS': return 'pts';
+    default: return 'reps';
+  }
+}
+
+export function sortMovements(block: WorkoutBlockResponse | null | undefined): WorkoutMovementResponse[] {
+  if (!block?.movements?.length) return [];
+  return [...block.movements].sort((a, b) => a.orderIndex - b.orderIndex);
+}
+
+/**
+ * Computes Circle21-style guided progression for the active workout block.
+ * Works for AMRAP, FOR_TIME (fixed rounds or chipper), EMOM, LADDER, INTERVAL,
+ * and gracefully falls back to free counter when movements lack rep counts.
+ */
+export function computeGuidedSnapshot(
+  workout: WorkoutResponse | null | undefined,
+  cursor: LaneLiveCursor
+): GuidedMovementSnapshot {
+  const blocks = workout?.blocks
+    ? [...workout.blocks].sort((a, b) => a.orderIndex - b.orderIndex)
+    : [];
+  const safeIdx = blocks.length > 0 ? Math.max(0, Math.min(cursor.currentBlockIndex, blocks.length - 1)) : 0;
+  const block = blocks[safeIdx] ?? null;
+  const scoreType = resolveBlockScoreType(block);
+  const movements = sortMovements(block);
+  const primaryUnit = movements[0]?.unit ?? null;
+  const unitLabel = unitToShortLabel(primaryUnit, scoreType);
+
+  const countableMovements = movements.filter((m) => m.reps != null && m.reps > 0);
+  const isRepGuided =
+    block != null &&
+    scoreType !== 'WEIGHT' &&
+    countableMovements.length > 0 &&
+    countableMovements.length === movements.length;
+
+  if (!isRepGuided) {
+    const manualIdx = movements.length > 0
+      ? Math.max(0, Math.min(cursor.currentMovementIndex, movements.length - 1))
+      : 0;
+    const targetTotal = block?.targetTotalReps ?? null;
+    const progress = targetTotal && targetTotal > 0 ? Math.min(1, cursor.currentReps / targetTotal) : 0;
+    return {
+      isGuided: false,
+      scoreType,
+      block,
+      movements,
+      currentMovement: movements[manualIdx] ?? null,
+      nextMovement: movements[manualIdx + 1] ?? null,
+      currentRound: Math.max(1, cursor.currentRound),
+      totalRounds: block?.rounds && block.rounds > 0 ? block.rounds : null,
+      repsInCurrentMovement: cursor.currentReps,
+      targetRepsForCurrentMovement: movements[manualIdx]?.reps ?? null,
+      repsPerRound: 0,
+      targetTotalReps: targetTotal,
+      blockCompleted: targetTotal != null && targetTotal > 0 && cursor.currentReps >= targetTotal,
+      progressRatio: progress,
+      unitLabel,
+    };
+  }
+
+  const repsPerRound = movements.reduce((sum, m) => sum + (m.reps ?? 0), 0);
+  const totalRounds =
+    block.rounds && block.rounds > 0
+      ? block.rounds
+      : block.blockType === 'FOR_TIME' || block.blockType === 'LADDER'
+        ? 1
+        : null;
+  const inferredTarget = totalRounds != null ? repsPerRound * totalRounds : null;
+  const targetTotalReps = block.targetTotalReps && block.targetTotalReps > 0 ? block.targetTotalReps : inferredTarget;
+
+  const totalReps = Math.max(0, cursor.currentReps);
+  const blockCompleted = targetTotalReps != null && totalReps >= targetTotalReps;
+
+  if (blockCompleted) {
+    const lastMovement = movements[movements.length - 1];
+    return {
+      isGuided: true,
+      scoreType,
+      block,
+      movements,
+      currentMovement: lastMovement,
+      nextMovement: null,
+      currentRound: totalRounds ?? Math.max(1, Math.ceil(totalReps / repsPerRound)),
+      totalRounds,
+      repsInCurrentMovement: lastMovement.reps ?? 0,
+      targetRepsForCurrentMovement: lastMovement.reps ?? null,
+      repsPerRound,
+      targetTotalReps,
+      blockCompleted: true,
+      progressRatio: 1,
+      unitLabel,
+    };
+  }
+
+  const completedRounds = Math.floor(totalReps / repsPerRound);
+  const currentRound = completedRounds + 1;
+  let remainder = totalReps % repsPerRound;
+
+  let currentMovementIndex = 0;
+  for (let i = 0; i < movements.length; i++) {
+    const mReps = movements[i].reps ?? 0;
+    if (remainder < mReps) {
+      currentMovementIndex = i;
+      break;
+    }
+    remainder -= mReps;
+  }
+
+  const currentMovement = movements[currentMovementIndex];
+  const isLastMovementInRound = currentMovementIndex === movements.length - 1;
+  const isLastRound = totalRounds != null && currentRound >= totalRounds;
+  const nextMovement = !isLastMovementInRound
+    ? movements[currentMovementIndex + 1]
+    : !isLastRound
+      ? movements[0]
+      : null;
+
+  const progressRatio =
+    targetTotalReps && targetTotalReps > 0
+      ? Math.min(1, totalReps / targetTotalReps)
+      : repsPerRound > 0
+        ? (totalReps % repsPerRound) / repsPerRound
+        : 0;
+
+  return {
+    isGuided: true,
+    scoreType,
+    block,
+    movements,
+    currentMovement,
+    nextMovement,
+    currentRound,
+    totalRounds,
+    repsInCurrentMovement: remainder,
+    targetRepsForCurrentMovement: currentMovement.reps ?? null,
+    repsPerRound,
+    targetTotalReps,
+    blockCompleted: false,
+    progressRatio,
+    unitLabel,
+  };
+}
+
+export interface RepStepResult {
+  nextCursor: LaneLiveCursor;
+  movementAdvanced: boolean;
+  roundAdvanced: boolean;
+  reachedTarget: boolean;
+}
+
+/**
+ * Applies a rep increment/decrement cleanly while updating round & movement indices
+ * automatically in guided mode and guarding bounds in free mode.
+ */
+export function applyRepDelta(
+  workout: WorkoutResponse | null | undefined,
+  cursor: LaneLiveCursor,
+  delta: number,
+  guidedEnabled: boolean
+): RepStepResult {
+  const prevGuided = computeGuidedSnapshot(workout, cursor);
+  const nextReps = Math.max(0, cursor.currentReps + delta);
+
+  const tentative: LaneLiveCursor = {
+    ...cursor,
+    currentReps: nextReps,
+    liveStatus: cursor.liveStatus === 'WAITING' ? 'ACTIVE' : cursor.liveStatus,
+  };
+
+  if (!guidedEnabled || !prevGuided.isGuided) {
+    return {
+      nextCursor: tentative,
+      movementAdvanced: false,
+      roundAdvanced: false,
+      reachedTarget: false,
+    };
+  }
+
+  // Clamp to targetTotalReps only when moving forward on bounded FOR_TIME blocks if desired?
+  // Allow slight overshoot prevention by capping at targetTotalReps on FOR_TIME when delta > 0
+  const boundedReps =
+    delta > 0 &&
+    prevGuided.scoreType === 'TIME' &&
+    prevGuided.targetTotalReps != null &&
+    nextReps > prevGuided.targetTotalReps
+      ? prevGuided.targetTotalReps
+      : nextReps;
+
+  const updated: LaneLiveCursor = { ...tentative, currentReps: boundedReps };
+  const nextGuided = computeGuidedSnapshot(workout, updated);
+
+  const nextMovIndex = nextGuided.currentMovement
+    ? Math.max(0, nextGuided.movements.findIndex((m) => m.id === nextGuided.currentMovement?.id))
+    : 0;
+
+  updated.currentRound = nextGuided.currentRound;
+  updated.currentMovementIndex = nextMovIndex;
+
+  const prevMovId = prevGuided.currentMovement?.id;
+  const nextMovId = nextGuided.currentMovement?.id;
+  const movementAdvanced = delta > 0 && (prevMovId !== nextMovId || (!prevGuided.blockCompleted && nextGuided.blockCompleted));
+  const roundAdvanced = delta > 0 && nextGuided.currentRound > prevGuided.currentRound;
+  const reachedTarget = delta > 0 && !prevGuided.blockCompleted && nextGuided.blockCompleted;
+
+  return {
+    nextCursor: updated,
+    movementAdvanced,
+    roundAdvanced,
+    reachedTarget,
+  };
+}
+
+export function formatMovementLine(m: WorkoutMovementResponse): string {
+  const parts: string[] = [];
+  if (m.reps != null && m.reps > 0) parts.push(String(m.reps));
+  parts.push(m.movementName);
+  if (m.volume != null && m.volume > 0) {
+    const unit = m.unit && m.unit !== 'NONE' ? ` ${unitToShortLabel(m.unit, 'REPS')}` : '';
+    parts.push(`(${m.volume}${unit})`);
+  }
+  return parts.join(' ');
+}

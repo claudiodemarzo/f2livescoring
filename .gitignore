@@ -35,3 +35,9 @@ build/
 ### Local H2 Database ###
 data/
 
+### Frontend Judge Terminal ###
+frontend/node_modules/
+frontend/dist/
+src/main/resources/static/
+
+
