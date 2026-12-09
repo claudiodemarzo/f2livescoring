@@ -10,11 +10,13 @@
     </parent>
     <groupId>org.demarzo</groupId>
     <artifactId>f2livescoring</artifactId>
-    <version>0.1.0-SNAPSHOT</version>
+    <version>${revision}</version>
     <name>f2livescoring</name>
     <description>FOSS, self-hostable Live Scoring &amp; Competition Management backend for Functional Fitness events</description>
 
     <properties>
+        <revision>0.1.0-SNAPSHOT</revision>
+        <f2.git.commit>unknown</f2.git.commit>
         <java.version>17</java.version>
         <springdoc.version>3.2.1</springdoc.version>
         <zxing.version>3.5.4</zxing.version>
@@ -120,6 +122,19 @@
             <plugin>
                 <groupId>org.springframework.boot</groupId>
                 <artifactId>spring-boot-maven-plugin</artifactId>
+                <executions>
+                    <execution>
+                        <id>build-info</id>
+                        <goals>
+                            <goal>build-info</goal>
+                        </goals>
+                        <configuration>
+                            <additionalProperties>
+                                <git.commit>${f2.git.commit}</git.commit>
+                            </additionalProperties>
+                        </configuration>
+                    </execution>
+                </executions>
             </plugin>
             <plugin>
                 <groupId>org.apache.maven.plugins</groupId>

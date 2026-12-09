@@ -1,0 +1,26 @@
+# Git & CI
+.git
+.gitignore
+.gitattributes
+.github
+
+# Local build outputs & generated artifacts
+target/
+dist/
+data/
+frontend/node_modules/
+frontend/dist/
+src/main/resources/static/
+
+# IDE & OS metadata
+.idea/
+.vscode/
+*.iml
+*.log
+.DS_Store
+
+# Non-runtime repository files
+README.md
+LICENSE
+docker-compose*.yml
+scripts/
