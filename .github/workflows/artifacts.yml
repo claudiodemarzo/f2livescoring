@@ -1,0 +1,241 @@
+name: Auto-Build Artifacts
+
+on:
+  workflow_run:
+    workflows:
+      - CI
+    types:
+      - completed
+    branches:
+      - master
+  workflow_dispatch:
+    inputs:
+      publish_edge_release:
+        description: "Update rolling 'edge' GitHub pre-release with built artifacts"
+        type: boolean
+        default: true
+      publish_docker:
+        description: "Push multi-arch Docker image (:edge, :sha-*) to GHCR"
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: artifacts-edge
+  cancel-in-progress: false
+
+jobs:
+  build-and-publish-edge:
+    name: Auto-Build & Publish Edge Artifacts
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event != 'pull_request')
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    env:
+      TARGET_SHA: ${{ github.event.workflow_run.head_sha || github.sha }}
+    steps:
+      - name: Checkout verified commit
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ env.TARGET_SHA }}
+          fetch-depth: 0
+
+      - name: Set up Node.js 24
+        uses: actions/setup-node@v7
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: "17"
+          cache: maven
+
+      - name: Build, verify and smoke-test edge artifacts
+        run: |
+          EXTRA_ARGS=()
+          if [[ "${GITHUB_EVENT_NAME}" == "workflow_run" ]]; then
+            # Full frontend + backend + PostgreSQL tests already passed in CI for this exact SHA
+            EXTRA_ARGS+=(--skip-tests)
+          fi
+          ./scripts/build-artifacts.sh \
+            --edge \
+            --include-compose \
+            --smoke-test \
+            "${EXTRA_ARGS[@]}"
+
+      - name: Upload historical edge artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: f2livescoring-edge-${{ env.TARGET_SHA }}
+          path: dist/
+          retention-days: 30
+          if-no-files-found: error
+
+      - name: Attest artifact build provenance
+        continue-on-error: true
+        uses: actions/attest-build-provenance@v4
+        with:
+          subject-path: |
+            dist/f2livescoring-edge.jar
+            dist/f2livescoring-frontend-edge.tar.gz
+
+      - name: Publish rolling 'edge' pre-release
+        if: ${{ github.event_name != 'workflow_dispatch' || inputs.publish_edge_release }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          SHORT_SHA="${TARGET_SHA::7}"
+          BUILD_DATE="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          IMAGE_REPO="ghcr.io/$(echo "${GITHUB_REPOSITORY}" | tr '[:upper:]' '[:lower:]')"
+          NOTES_FILE="$(mktemp)"
+
+          cat > "$NOTES_FILE" <<EOF
+          Automated rolling build from \`master\` commit \`${SHORT_SHA}\` (\`${TARGET_SHA}\`), built at \`${BUILD_DATE}\`.
+
+          ### Quick Start — Standalone Fat JAR (H2 + Judge Terminal PWA included)
+          \`\`\`bash
+          java -jar f2livescoring-edge.jar
+          \`\`\`
+
+          ### Quick Start — Docker (Multi-Arch \`amd64\` / \`arm64\`)
+          \`\`\`bash
+          docker pull ${IMAGE_REPO}:edge
+          # or with PostgreSQL:
+          F2_IMAGE_TAG=edge docker compose -f docker-compose.ghcr.yml up -d
+          \`\`\`
+
+          ### Checksums (\`SHA256SUMS.txt\`)
+          \`\`\`
+          $(cat dist/SHA256SUMS.txt)
+          \`\`\`
+          EOF
+
+          git tag -f edge "$TARGET_SHA"
+          git push --force origin refs/tags/edge
+
+          if gh release view edge >/dev/null 2>&1; then
+            gh release edit edge \
+              --title "F2LiveScoring Edge (Rolling Build)" \
+              --notes-file "$NOTES_FILE" \
+              --prerelease
+            gh release upload edge --clobber \
+              dist/f2livescoring-edge.jar \
+              dist/f2livescoring-frontend-edge.tar.gz \
+              dist/docker-compose.ghcr.yml \
+              dist/SHA256SUMS.txt \
+              dist/build-manifest.json
+          else
+            gh release create edge \
+              --title "F2LiveScoring Edge (Rolling Build)" \
+              --notes-file "$NOTES_FILE" \
+              --prerelease \
+              dist/f2livescoring-edge.jar \
+              dist/f2livescoring-frontend-edge.tar.gz \
+              dist/docker-compose.ghcr.yml \
+              dist/SHA256SUMS.txt \
+              dist/build-manifest.json
+          fi
+
+          rm -f "$NOTES_FILE"
+
+      - name: Write build summary
+        run: |
+          {
+            echo "### Auto-Built Edge Artifacts (\`${TARGET_SHA::7}\`)"
+            echo '```'
+            cat dist/SHA256SUMS.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  publish-docker-edge:
+    name: Auto-Build & Push Multi-Arch Docker Image (edge)
+    if: >-
+      (github.event_name == 'workflow_dispatch' && inputs.publish_docker) ||
+      (github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event != 'pull_request')
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    env:
+      TARGET_SHA: ${{ github.event.workflow_run.head_sha || github.sha }}
+    steps:
+      - name: Checkout verified commit
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ env.TARGET_SHA }}
+
+      - name: Set up QEMU (for linux/arm64)
+        uses: docker/setup-qemu-action@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Prepare image repository and target SHA metadata
+        id: prep
+        run: |
+          IMAGE_REPO="ghcr.io/$(echo "${GITHUB_REPOSITORY}" | tr '[:upper:]' '[:lower:]')"
+          echo "image_repo=${IMAGE_REPO}" >> "$GITHUB_OUTPUT"
+          echo "short_sha=${TARGET_SHA::7}" >> "$GITHUB_OUTPUT"
+
+      - name: Compute image metadata
+        id: meta
+        uses: docker/metadata-action@v6
+        with:
+          images: ${{ steps.prep.outputs.image_repo }}
+          tags: |
+            type=raw,value=edge
+            type=raw,value=sha-${{ steps.prep.outputs.short_sha }}
+
+      - name: Build and push multi-arch Docker image
+        id: push
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          build-args: |
+            APP_VERSION=edge-${{ steps.prep.outputs.short_sha }}
+            GIT_COMMIT=${{ env.TARGET_SHA }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Attest Docker image build provenance
+        continue-on-error: true
+        uses: actions/attest-build-provenance@v4
+        with:
+          subject-name: ${{ steps.prep.outputs.image_repo }}
+          subject-digest: ${{ steps.push.outputs.digest }}
+          push-to-registry: true
+
+      - name: Write Docker summary
+        run: |
+          {
+            echo "### Multi-Arch Docker Image Published"
+            echo "- Image: \`${{ steps.prep.outputs.image_repo }}:edge\`"
+            echo "- Tag: \`${{ steps.prep.outputs.image_repo }}:sha-${{ steps.prep.outputs.short_sha }}\`"
+            echo "- Digest: \`${{ steps.push.outputs.digest }}\`"
+            echo "- Platforms: \`linux/amd64\`, \`linux/arm64\`"
+          } >> "$GITHUB_STEP_SUMMARY"
