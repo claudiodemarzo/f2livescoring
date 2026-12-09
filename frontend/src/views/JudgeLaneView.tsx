@@ -88,12 +88,24 @@ export function JudgeLaneView({
   const lastCountdownSecRef = useRef<number | null>(null);
   const capChimedRef = useRef(false);
 
-  // Sync weight input when switching lanes or receiving remote weight
+  // Sync weight input when switching lanes, blocks, or resetting heat
   useEffect(() => {
     if (cursor.currentWeight != null) {
       setWeightInput(String(cursor.currentWeight));
+    } else {
+      setWeightInput('60');
     }
-  }, [lane.id, cursor.currentWeight]);
+  }, [lane.id, cursor.currentBlockIndex, heat.timer.timerStartedAt, cursor.currentWeight]);
+
+  // Reset audio cue refs on heat start/reset or block change, and clear undo on server heat reset
+  const isHeatScheduled = heat.timer.status === 'SCHEDULED';
+  useEffect(() => {
+    capChimedRef.current = false;
+    lastCountdownSecRef.current = null;
+    if (isHeatScheduled && !localFallbackTimer) {
+      setUndoStack([]);
+    }
+  }, [heat.id, heat.timer.timerStartedAt, isHeatScheduled, cursor.currentBlockIndex, localFallbackTimer]);
 
   // 100ms ticker for crisp tabular clock
   useEffect(() => {

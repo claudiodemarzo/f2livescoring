@@ -123,7 +123,7 @@ export function App() {
   const [arenas, setArenas] = useState<ArenaResponse[]>([]);
   const [workouts, setWorkouts] = useState<WorkoutResponse[]>([]);
   const [heats, setHeats] = useState<HeatResponse[]>([]);
-  const [judges, setJudges] = useState<JudgeResponse[]>([]);
+  const [, setJudges] = useState<JudgeResponse[]>([]);
   const [judgeNotes, setJudgeNotes] = useState<JudgeNoteResponse[]>([]);
   const [lastSyncedAt, setLastSyncedAt] = useState<string | null>(null);
 
@@ -707,6 +707,7 @@ export function App() {
         />
       ) : route.name === 'head' && activeHeat && api && session.canHeadJudge ? (
         <HeadJudgeView
+          key={activeHeat.id}
           locale={locale}
           heat={activeHeat}
           allHeats={heats}
@@ -725,6 +726,7 @@ export function App() {
         />
       ) : route.name === 'scorecard' && activeHeat && activeLane && activeCursor && api ? (
         <ScorecardView
+          key={`${activeHeat.id}:${activeLane.laneNumber}`}
           locale={locale}
           heat={activeHeat}
           lane={activeLane}
@@ -749,6 +751,7 @@ export function App() {
         />
       ) : route.name === 'lane' && activeHeat && activeLane && activeCursor ? (
         <JudgeLaneView
+          key={`${activeHeat.id}:${activeLane.laneNumber}`}
           locale={locale}
           heat={activeHeat}
           lane={activeLane}
