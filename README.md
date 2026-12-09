@@ -37,6 +37,11 @@ A **FOSS (GPL-3.0), self-hostable Live Scoring & Competition Management backend*
   - Bulk participant CSV import and CSV exports for participants, division leaderboards, workout scores, and printable heat sheets.
 - **Interactive OpenAPI / Swagger UI**:
   - Available at `/swagger-ui.html` (OpenAPI spec at `/v3/api-docs`).
+- **Offline-First Judge Terminal PWA (`frontend/`)**:
+  - Lightweight Preact + TypeScript + Tailwind CSS v4 + STOMP WebSocket + IndexedDB PWA served same-origin at `/` (`Daylight Chalk` light mode & `Arena Graphite` dark mode, EN/IT).
+  - Floor Judge live judging pad (Circle21 guided movement progression + adaptive `FOR_WEIGHT` / free counter, undo, no-rep, tiebreak, multi-block scorecard, isolated athlete 4-digit PIN handoff, Lane Station Lock & My Heats, Wake Lock, haptics, optional Web Audio cues).
+  - Conditional **Head Judge Console** (server-authoritative heat timer controls, live multi-lane grid, score validation/locking, lane swaps, private judge notes).
+  - Full offline resilience: IndexedDB event cache, clock-offset continuous timer + offline fallback stopwatch, coalesced idempotent live sync, conflict-aware score outbox, and JSON backup receipt export.
 
 ---
 
@@ -44,14 +49,24 @@ A **FOSS (GPL-3.0), self-hostable Live Scoring & Competition Management backend*
 
 ### 1. Local Box Mode (H2 file DB, zero dependencies)
 ```bash
+# Build Judge Terminal PWA into Spring Boot static assets (one-time or after frontend edits)
+npm --prefix frontend install
+npm --prefix frontend run build:static
+
 mvn spring-boot:run
 ```
+- Judge Terminal PWA: `http://localhost:8080/`
 - API base URL: `http://localhost:8080/api/v1`
 - Swagger UI: `http://localhost:8080/swagger-ui.html`
 - WebSocket STOMP: `ws://localhost:8080/ws` (SockJS at `/ws-sockjs`)
 - H2 Console: `http://localhost:8080/h2-console`
 
-### 2. Docker Compose (PostgreSQL + Backend)
+For live frontend development with HMR proxied to `:8080`:
+```bash
+npm --prefix frontend run dev
+```
+
+### 2. Docker Compose (PostgreSQL + Backend + Judge Terminal PWA)
 ```bash
 docker compose up --build
 ```
