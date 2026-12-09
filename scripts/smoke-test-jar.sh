@@ -95,7 +95,7 @@ trap cleanup EXIT
 echo "[smoke] Starting $JAR_ABS on 127.0.0.1:${PORT}..."
 (
   cd "$WORK_DIR"
-  exec java -Djava.awt.headless=true -jar "$JAR_ABS" \
+  exec java -Djava.awt.headless=true -Dh2.bindAddress=127.0.0.1 -jar "$JAR_ABS" \
     --server.address=127.0.0.1 \
     --server.port="$PORT" \
     --f2.security.enabled=true

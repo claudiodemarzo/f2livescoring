@@ -235,7 +235,7 @@ build_once() {
   for required_entry in \
     "BOOT-INF/classes/static/index.html" \
     "BOOT-INF/classes/static/manifest.webmanifest" \
-    "BOOT-INF/classes/META-INF/build-info.properties"; do
+    "META-INF/build-info.properties"; do
     if ! grep -Fqx "$required_entry" <<< "$jar_toc"; then
       echo "Error: fat JAR is missing expected entry '${required_entry}'" >&2
       exit 1
