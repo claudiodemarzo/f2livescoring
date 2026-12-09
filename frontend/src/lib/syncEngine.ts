@@ -106,6 +106,33 @@ export async function saveCachedBundle(bundle: CachedEventBundle): Promise<void>
   await kvSet(CACHE_KEY_BUNDLE, bundle);
 }
 
+/**
+ * Merges only fulfilled slices over the existing persisted IndexedDB bundle.
+ * Returns null without modifying IndexedDB when patch is empty (e.g. total refresh failure).
+ */
+export async function mergeAndSaveCachedBundle(
+  patch: Partial<Omit<CachedEventBundle, 'lastSyncedAt'>>,
+  syncedAt?: string
+): Promise<CachedEventBundle | null> {
+  const hasUpdates = (
+    Object.values(patch) as unknown[]
+  ).some((value) => value !== undefined);
+  if (!hasUpdates) return null;
+
+  const existing = await loadCachedBundle();
+  const merged: CachedEventBundle = {
+    eventConfig: patch.eventConfig !== undefined ? patch.eventConfig : existing.eventConfig,
+    arenas: patch.arenas !== undefined ? patch.arenas : existing.arenas,
+    workouts: patch.workouts !== undefined ? patch.workouts : existing.workouts,
+    heats: patch.heats !== undefined ? patch.heats : existing.heats,
+    judges: patch.judges !== undefined ? patch.judges : existing.judges,
+    judgeNotes: patch.judgeNotes !== undefined ? patch.judgeNotes : existing.judgeNotes,
+    lastSyncedAt: syncedAt ?? new Date().toISOString(),
+  };
+  await saveCachedBundle(merged);
+  return merged;
+}
+
 export async function loadLocalReceipts(): Promise<LocalReceiptRecord[]> {
   return (await kvGet<LocalReceiptRecord[]>(CACHE_KEY_RECEIPTS)) ?? [];
 }

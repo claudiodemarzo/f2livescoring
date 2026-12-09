@@ -7,6 +7,9 @@ import {
   enqueueScoreSubmission,
   flushOutbox,
   listOutbox,
+  loadCachedBundle,
+  mergeAndSaveCachedBundle,
+  saveCachedBundle,
   updateQueuedScorePinAndRetry,
 } from './syncEngine';
 
@@ -87,5 +90,38 @@ describe('syncEngine', () => {
     expect(res.syncedCount).toBe(0);
     expect(res.remainingCount).toBe(1);
     expect(res.conflictCount).toBe(0);
+  });
+
+  it('preserves existing cached event bundle when refresh fails or partially succeeds (AUD-1)', async () => {
+    const initialSyncedAt = '2026-12-09T09:00:00.000Z';
+    await saveCachedBundle({
+      eventConfig: { id: 1, name: 'Milano Throwdown' } as never,
+      arenas: [{ id: 10, name: 'Main Arena', laneCount: 8, location: null, active: true }],
+      workouts: [{ id: 20, name: 'Event 1' } as never],
+      heats: [{ id: 30, heatNumber: 1 } as never],
+      judges: [{ id: 40, code: 'J01' } as never],
+      judgeNotes: [],
+      lastSyncedAt: initialSyncedAt,
+    });
+
+    // Empty patch (all 6 API calls failed): must NOT wipe cache or bump lastSyncedAt
+    const noop = await mergeAndSaveCachedBundle({}, '2026-12-09T10:00:00.000Z');
+    expect(noop).toBeNull();
+    const afterFailure = await loadCachedBundle();
+    expect(afterFailure.heats).toHaveLength(1);
+    expect(afterFailure.workouts).toHaveLength(1);
+    expect(afterFailure.lastSyncedAt).toBe(initialSyncedAt);
+
+    // Partial patch (only heats succeeded): merges over IDB without wiping arenas/workouts
+    const updatedSyncedAt = '2026-12-09T10:05:00.000Z';
+    const merged = await mergeAndSaveCachedBundle(
+      { heats: [{ id: 30, heatNumber: 1 } as never, { id: 31, heatNumber: 2 } as never] },
+      updatedSyncedAt
+    );
+    expect(merged?.heats).toHaveLength(2);
+    expect(merged?.arenas).toHaveLength(1);
+    expect(merged?.workouts).toHaveLength(1);
+    expect(merged?.eventConfig?.name).toBe('Milano Throwdown');
+    expect(merged?.lastSyncedAt).toBe(updatedSyncedAt);
   });
 });

@@ -17,9 +17,10 @@ import {
   loadCachedBundle,
   loadLocalReceipts,
   markOutboxItemPending,
+  mergeAndSaveCachedBundle,
   removeOutboxItem,
-  saveCachedBundle,
   updateQueuedScorePinAndRetry,
+  type CachedEventBundle,
   type LocalReceiptRecord,
   type OutboxItem,
 } from './lib/syncEngine';
@@ -224,15 +225,20 @@ export function App() {
     Promise.all([loadCachedBundle(), listOutbox(), loadLocalReceipts()]).then(
       ([bundle, queued, recs]) => {
         if (bundle.eventConfig) {
-          setEventConfig(bundle.eventConfig);
-          applyEventBrandColor(bundle.eventConfig.brandPrimaryColor);
+          setEventConfig((cur) => {
+            if (cur) return cur;
+            applyEventBrandColor(bundle.eventConfig!.brandPrimaryColor);
+            return bundle.eventConfig;
+          });
         }
-        if (bundle.arenas.length) setArenas(bundle.arenas);
-        if (bundle.workouts.length) setWorkouts(bundle.workouts);
-        if (bundle.heats.length) setHeats(bundle.heats);
-        if (bundle.judges.length) setJudges(bundle.judges);
-        if (bundle.judgeNotes.length) setJudgeNotes(bundle.judgeNotes);
-        if (bundle.lastSyncedAt) setLastSyncedAt(bundle.lastSyncedAt);
+        if (bundle.arenas.length) setArenas((cur) => (cur.length > 0 ? cur : bundle.arenas));
+        if (bundle.workouts.length) setWorkouts((cur) => (cur.length > 0 ? cur : bundle.workouts));
+        if (bundle.heats.length) setHeats((cur) => (cur.length > 0 ? cur : bundle.heats));
+        if (bundle.judges.length) setJudges((cur) => (cur.length > 0 ? cur : bundle.judges));
+        if (bundle.judgeNotes.length) {
+          setJudgeNotes((cur) => (cur.length > 0 ? cur : bundle.judgeNotes));
+        }
+        if (bundle.lastSyncedAt) setLastSyncedAt((cur) => cur ?? bundle.lastSyncedAt);
         setOutbox(queued);
         setReceipts(recs);
       }
@@ -291,43 +297,46 @@ export function App() {
           api.getJudgeNotes(),
         ]);
 
-      const nextCfg = cfgRes.status === 'fulfilled' ? cfgRes.value : eventConfig;
-      const nextArenas = arenasRes.status === 'fulfilled' ? arenasRes.value : arenas;
-      const nextWorkouts = workoutsRes.status === 'fulfilled' ? workoutsRes.value : workouts;
-      const nextHeats = heatsRes.status === 'fulfilled' ? heatsRes.value : heats;
-      const nextJudges = judgesRes.status === 'fulfilled' ? judgesRes.value : judges;
-      const nextNotes = notesRes.status === 'fulfilled' ? notesRes.value : judgeNotes;
-      const syncedAt = new Date().toISOString();
+      const patch: Partial<Omit<CachedEventBundle, 'lastSyncedAt'>> = {};
 
       if (cfgRes.status === 'fulfilled') {
+        patch.eventConfig = cfgRes.value;
         setEventConfig(cfgRes.value);
         applyEventBrandColor(cfgRes.value.brandPrimaryColor);
       }
-      if (arenasRes.status === 'fulfilled') setArenas(arenasRes.value);
-      if (workoutsRes.status === 'fulfilled') setWorkouts(workoutsRes.value);
+      if (arenasRes.status === 'fulfilled') {
+        patch.arenas = arenasRes.value;
+        setArenas(arenasRes.value);
+      }
+      if (workoutsRes.status === 'fulfilled') {
+        patch.workouts = workoutsRes.value;
+        setWorkouts(workoutsRes.value);
+      }
       if (heatsRes.status === 'fulfilled') {
+        patch.heats = heatsRes.value;
         setHeats(heatsRes.value);
         if (heatsRes.value[0]?.timer?.serverTime) {
           setClockOffsetMs(computeClockOffsetMs(heatsRes.value[0].timer.serverTime, Date.now()));
         }
       }
-      if (judgesRes.status === 'fulfilled') setJudges(judgesRes.value);
-      if (notesRes.status === 'fulfilled') setJudgeNotes(notesRes.value);
-      setLastSyncedAt(syncedAt);
+      if (judgesRes.status === 'fulfilled') {
+        patch.judges = judgesRes.value;
+        setJudges(judgesRes.value);
+      }
+      if (notesRes.status === 'fulfilled') {
+        patch.judgeNotes = notesRes.value;
+        setJudgeNotes(notesRes.value);
+      }
 
-      await saveCachedBundle({
-        eventConfig: nextCfg,
-        arenas: nextArenas,
-        workouts: nextWorkouts,
-        heats: nextHeats,
-        judges: nextJudges,
-        judgeNotes: nextNotes,
-        lastSyncedAt: syncedAt,
-      });
+      const syncedAt = new Date().toISOString();
+      const merged = await mergeAndSaveCachedBundle(patch, syncedAt);
+      if (merged?.lastSyncedAt) {
+        setLastSyncedAt(merged.lastSyncedAt);
+      }
     } finally {
       setRefreshing(false);
     }
-  }, [api, arenas, eventConfig, heats, judgeNotes, judges, workouts]);
+  }, [api]);
 
   // Drain offline outbox queue
   const runOutboxFlush = useCallback(async () => {
