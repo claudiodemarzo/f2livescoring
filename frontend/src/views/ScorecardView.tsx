@@ -642,7 +642,7 @@ export function ScorecardView({
               setAthletePin('');
               setPinModalOpen(true);
             }}
-            class="btn-tactile flex h-12 flex-1 items-center justify-center gap-2 rounded-md bg-[var(--accent)] px-4 text-sm font-bold text-[var(--accent-ink)] disabled:opacity-60"
+            class="btn-tactile flex h-12 shrink-0 items-center justify-center gap-2 rounded-md bg-[var(--accent)] px-4 text-sm font-bold text-[var(--accent-ink)] disabled:opacity-60 sm:flex-1"
           >
             <IconShield size={17} />
             <span>{t(locale, 'handToAthlete')}</span>

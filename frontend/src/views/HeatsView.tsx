@@ -305,7 +305,7 @@ export function HeatsView({
                 </div>
 
                 {/* Lanes Grid */}
-                <div class="grid grid-cols-1 divide-y divide-[var(--border-hairline)] sm:grid-cols-2 sm:divide-y-0">
+                <div class="grid grid-cols-1 sm:grid-cols-2">
                   {heat.lanes.map((lane) => {
                     const occupied = lane.participantId != null;
                     const isMine = laneMatchesJudge(lane);
@@ -316,7 +316,7 @@ export function HeatsView({
                     return (
                       <div
                         key={lane.id}
-                        class={`flex items-center justify-between gap-2 border-b border-[var(--border-hairline)] px-3 py-2.5 sm:odd:border-r ${
+                        class={`flex items-center justify-between gap-2 border-b border-[var(--border-hairline)] px-3 py-2.5 last:border-b-0 sm:odd:border-r sm:[&:nth-last-child(2):nth-child(odd)]:border-b-0 ${
                           isMine ? 'bg-[var(--accent-soft)]' : ''
                         }`}
                       >

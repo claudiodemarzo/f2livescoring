@@ -56,9 +56,11 @@ export function LoginView({
     setErrorMsg(null);
     setSubmitting(true);
 
-    const cleanUrl = normalizeServerUrl(serverUrl);
-    const cleanKey = apiKey.trim();
-    const cleanCode = judgeCode.trim();
+    const form = e.currentTarget as HTMLFormElement | null;
+    const fd = form ? new FormData(form) : null;
+    const cleanUrl = normalizeServerUrl(String(fd?.get('serverUrl') ?? serverUrl));
+    const cleanKey = String(fd?.get('apiKey') ?? apiKey).trim();
+    const cleanCode = String(fd?.get('judgeCode') ?? judgeCode).trim();
 
     try {
       const client = new F2ApiClient({
@@ -227,6 +229,7 @@ export function LoginView({
                 {t(locale, 'apiKey')}
               </label>
               <input
+                name="apiKey"
                 type="password"
                 value={apiKey}
                 onInput={(e) => setApiKey((e.target as HTMLInputElement).value)}
@@ -243,6 +246,7 @@ export function LoginView({
               {t(locale, 'judgeIdentity')}
             </label>
             <input
+              name="judgeCode"
               type="text"
               value={judgeCode}
               onInput={(e) => setJudgeCode((e.target as HTMLInputElement).value)}
@@ -264,6 +268,7 @@ export function LoginView({
             {showAdvanced && (
               <div class="mt-2">
                 <input
+                  name="serverUrl"
                   type="url"
                   value={serverUrl}
                   onInput={(e) => setServerUrl((e.target as HTMLInputElement).value)}

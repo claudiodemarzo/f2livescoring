@@ -331,11 +331,11 @@ export function JudgeLaneView({
     guided.blockCompleted;
 
   return (
-    <main class="pb-safe mx-auto flex w-full max-w-6xl flex-1 flex-col gap-3 px-3 py-3 sm:px-4">
+    <main class="pb-safe mx-auto flex w-full max-w-6xl flex-1 flex-col gap-2.5 px-3 py-2.5 sm:gap-3 sm:px-4 sm:py-3">
       {/* Top Instrument Plate: Athlete Identity + Synchronized Server Clock */}
       <section class="grid grid-cols-1 divide-y divide-[var(--border-hairline)] rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-surface)] md:grid-cols-12 md:divide-x md:divide-y-0">
         {/* Athlete & Lane Strip */}
-        <div class="flex items-center justify-between gap-3 px-3.5 py-3 md:col-span-7">
+        <div class="flex items-center justify-between gap-2.5 px-3 py-2 sm:px-3.5 sm:py-3 md:col-span-7">
           <div class="flex min-w-0 items-center gap-3">
             <div class="font-tabular flex h-12 w-12 shrink-0 flex-col items-center justify-center rounded-md bg-[var(--ink-primary)] text-[var(--bg-canvas)]">
               <span class="text-[9px] font-semibold tracking-widest uppercase opacity-75">
@@ -552,7 +552,7 @@ export function JudgeLaneView({
 
           {/* Active Movement & Monumental Counter Plate */}
           <div
-            class={`flex flex-1 flex-col justify-between rounded-lg border bg-[var(--bg-surface)] p-4 transition-colors duration-100 ${
+            class={`flex flex-1 flex-col justify-between rounded-lg border bg-[var(--bg-surface)] p-3 sm:p-4 transition-colors duration-100 ${
               lastFlash === 'norep'
                 ? 'border-[var(--signal-danger)]'
                 : lastFlash === 'rep'
@@ -603,9 +603,9 @@ export function JudgeLaneView({
               </div>
 
               {/* Monumental Numeric Readout */}
-              <div class="mt-3 flex items-baseline justify-between gap-3">
+              <div class="mt-2 flex items-baseline justify-between gap-3 sm:mt-3">
                 {isWeightBlock ? (
-                  <div class="font-tabular text-6xl font-bold leading-none tracking-tight text-[var(--ink-primary)]">
+                  <div class="font-tabular text-5xl font-bold leading-none tracking-tight text-[var(--ink-primary)] sm:text-6xl">
                     {cursor.currentWeight ?? 0}
                     <span class="ml-1.5 text-2xl font-semibold text-[var(--ink-muted)]">
                       {guided.unitLabel}
@@ -613,16 +613,16 @@ export function JudgeLaneView({
                   </div>
                 ) : guidedEnabled && guided.isGuided && guided.targetRepsForCurrentMovement ? (
                   <div class="flex items-baseline gap-2">
-                    <span class="font-tabular text-6xl font-bold leading-none tracking-tight text-[var(--ink-primary)] sm:text-7xl">
+                    <span class="font-tabular text-5xl font-bold leading-none tracking-tight text-[var(--ink-primary)] sm:text-7xl">
                       {guided.repsInCurrentMovement}
                     </span>
-                    <span class="font-tabular text-2xl font-semibold text-[var(--ink-muted)]">
+                    <span class="font-tabular text-xl font-semibold text-[var(--ink-muted)] sm:text-2xl">
                       / {guided.targetRepsForCurrentMovement}
                     </span>
                   </div>
                 ) : (
                   <div class="flex items-baseline gap-2">
-                    <span class="font-tabular text-6xl font-bold leading-none tracking-tight text-[var(--ink-primary)] sm:text-7xl">
+                    <span class="font-tabular text-5xl font-bold leading-none tracking-tight text-[var(--ink-primary)] sm:text-7xl">
                       {cursor.currentReps}
                     </span>
                     <span class="font-tabular text-lg font-semibold text-[var(--ink-muted)]">
@@ -908,7 +908,7 @@ export function JudgeLaneView({
                   type="button"
                   disabled={!judgingUnlocked}
                   onClick={() => handleRepDelta(1)}
-                  class={`pad-key col-span-8 flex min-h-48 flex-col items-center justify-center rounded-lg border border-transparent bg-[var(--accent)] text-[var(--accent-ink)] disabled:opacity-40 sm:min-h-60 ${
+                  class={`pad-key col-span-8 flex min-h-40 flex-col items-center justify-center rounded-lg border border-transparent bg-[var(--accent)] text-[var(--accent-ink)] disabled:opacity-40 sm:min-h-60 ${
                     prefs.leftHanded ? 'order-2' : 'order-1'
                   }`}
                 >
