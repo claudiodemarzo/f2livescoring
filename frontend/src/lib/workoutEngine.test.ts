@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import {
   applyRepDelta,
   computeGuidedSnapshot,
+  reconcileServerLaneCursor,
   reduceLaneCursor,
   switchBlockCursor,
   type LaneLiveCursor,
@@ -264,5 +265,110 @@ describe('workoutEngine', () => {
     // A single UNDO immediately reverts 90 -> 89
     state = reduceLaneCursor(state, { type: 'UNDO' }).state;
     expect(state.cursor.currentReps).toBe(89);
+  });
+
+  it('strips sticky backend currentWeight and lastTiebreakSeconds across multi-block switches (AUD3-3)', () => {
+    const threeBlockWorkout: WorkoutResponse = {
+      ...AMRAP_WORKOUT,
+      blocks: [
+        { ...FOR_TIME_WORKOUT.blocks[0], id: 201, orderIndex: 0, scoreLabel: '1A' },
+        {
+          ...AMRAP_WORKOUT.blocks[0],
+          id: 202,
+          orderIndex: 1,
+          blockType: 'FOR_WEIGHT',
+          scoreType: 'WEIGHT',
+          scoreLabel: '1B',
+          movements: [{ ...AMRAP_WORKOUT.blocks[0].movements[0], unit: 'KG', movementName: 'Snatch' }],
+        },
+        {
+          ...AMRAP_WORKOUT.blocks[0],
+          id: 203,
+          orderIndex: 2,
+          blockType: 'AMRAP',
+          scoreType: 'REPS',
+          scoreLabel: '1C',
+        },
+      ],
+    };
+
+    const snapshots: Record<number, LaneLiveCursor> = {
+      201: baseCursor({ currentBlockIndex: 0, currentReps: 20, lastTiebreakSeconds: 120 }),
+      202: baseCursor({ currentBlockIndex: 1, currentWeight: 102.5 }),
+      203: baseCursor({ currentBlockIndex: 2, currentReps: 5, currentWeight: null, lastTiebreakSeconds: null }),
+    };
+
+    // Server STOMP frame on Block 1C still carries sticky 102.5kg from 1B and 120s tiebreak from 1A
+    const reconciled1C = reconcileServerLaneCursor(
+      baseCursor({
+        currentBlockIndex: 2,
+        currentReps: 5,
+        currentWeight: 102.5,
+        lastTiebreakSeconds: 120,
+      }),
+      threeBlockWorkout,
+      snapshots
+    );
+    expect(reconciled1C.currentWeight).toBeNull();
+    expect(reconciled1C.lastTiebreakSeconds).toBeNull();
+
+    // Even without local snapshots, non-WEIGHT block strips sticky currentWeight
+    const reconciledNoSnaps = reconcileServerLaneCursor(
+      baseCursor({ currentBlockIndex: 2, currentWeight: 102.5, lastTiebreakSeconds: 120 }),
+      threeBlockWorkout,
+      undefined
+    );
+    expect(reconciledNoSnaps.currentWeight).toBeNull();
+
+    // Two-lift workout: 1A (100kg Snatch) -> 1B (Clean & Jerk, no weight yet)
+    const twoLiftWorkout: WorkoutResponse = {
+      ...AMRAP_WORKOUT,
+      blocks: [
+        {
+          ...AMRAP_WORKOUT.blocks[0],
+          id: 301,
+          orderIndex: 0,
+          blockType: 'FOR_WEIGHT',
+          scoreType: 'WEIGHT',
+          scoreLabel: '1A',
+          movements: [{ ...AMRAP_WORKOUT.blocks[0].movements[0], unit: 'KG', movementName: 'Snatch' }],
+        },
+        {
+          ...AMRAP_WORKOUT.blocks[0],
+          id: 302,
+          orderIndex: 1,
+          blockType: 'FOR_WEIGHT',
+          scoreType: 'WEIGHT',
+          scoreLabel: '1B',
+          movements: [{ ...AMRAP_WORKOUT.blocks[0].movements[0], unit: 'KG', movementName: 'Clean & Jerk' }],
+        },
+      ],
+    };
+    const twoLiftSnaps: Record<number, LaneLiveCursor> = {
+      301: baseCursor({ currentBlockIndex: 0, currentWeight: 100 }),
+      302: baseCursor({ currentBlockIndex: 1, currentWeight: null }),
+    };
+    const reconciledCJ = reconcileServerLaneCursor(
+      baseCursor({ currentBlockIndex: 1, currentWeight: 100 }),
+      twoLiftWorkout,
+      twoLiftSnaps
+    );
+    expect(reconciledCJ.currentWeight).toBeNull();
+
+    // Once athlete actually lifts 120kg on 1B (or another device logs 120kg), it is accepted
+    const acceptedNewLift = reconcileServerLaneCursor(
+      baseCursor({ currentBlockIndex: 1, currentWeight: 120 }),
+      twoLiftWorkout,
+      twoLiftSnaps
+    );
+    expect(acceptedNewLift.currentWeight).toBe(120);
+
+    // If athlete legitimately lifts 100kg on 1B too (recorded in 302 snapshot), keep 100kg
+    const acceptedSameLift = reconcileServerLaneCursor(
+      baseCursor({ currentBlockIndex: 1, currentWeight: 100 }),
+      twoLiftWorkout,
+      { ...twoLiftSnaps, 302: baseCursor({ currentBlockIndex: 1, currentWeight: 100 }) }
+    );
+    expect(acceptedSameLift.currentWeight).toBe(100);
   });
 });

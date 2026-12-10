@@ -520,3 +520,72 @@ export function reduceLaneCursor(
       };
   }
 }
+
+/**
+ * Reconciles an incoming server lane snapshot against the active workout block and
+ * local per-block snapshots so backend-sticky fields (LiveJudgingService only updates
+ * currentWeight and lastTiebreakSeconds when non-null) do not leak across multi-block
+ * switches on subsequent STOMP broadcasts (AUD3-3).
+ */
+export function reconcileServerLaneCursor(
+  incomingLane: LaneLiveCursor,
+  workout: WorkoutResponse | null | undefined,
+  laneBlockSnapshots: Record<number, LaneLiveCursor> | undefined
+): LaneLiveCursor {
+  let currentWeight = incomingLane.currentWeight;
+  let lastTiebreakSeconds = incomingLane.lastTiebreakSeconds;
+
+  const blocks = sortBlocks(workout);
+  const activeBlock =
+    blocks.length > 0
+      ? blocks[Math.max(0, Math.min(blocks.length - 1, incomingLane.currentBlockIndex))] ?? null
+      : null;
+
+  if (activeBlock) {
+    const activeScoreType = resolveBlockScoreType(activeBlock);
+    const activeSnap = laneBlockSnapshots?.[activeBlock.id];
+
+    if (activeScoreType !== 'WEIGHT') {
+      currentWeight = null;
+    } else if (
+      currentWeight != null &&
+      activeSnap &&
+      activeSnap.currentWeight === null &&
+      laneBlockSnapshots
+    ) {
+      const ownedByOtherBlock = Object.entries(laneBlockSnapshots).some(
+        ([bid, snap]) => Number(bid) !== activeBlock.id && snap.currentWeight === currentWeight
+      );
+      if (ownedByOtherBlock) {
+        currentWeight = null;
+      }
+    }
+
+    if (
+      lastTiebreakSeconds != null &&
+      activeSnap &&
+      activeSnap.lastTiebreakSeconds === null &&
+      laneBlockSnapshots
+    ) {
+      const ownedByOtherBlock = Object.entries(laneBlockSnapshots).some(
+        ([bid, snap]) =>
+          Number(bid) !== activeBlock.id && snap.lastTiebreakSeconds === lastTiebreakSeconds
+      );
+      if (ownedByOtherBlock) {
+        lastTiebreakSeconds = null;
+      }
+    }
+  }
+
+  return {
+    liveStatus: incomingLane.liveStatus,
+    currentBlockIndex: incomingLane.currentBlockIndex,
+    currentRound: incomingLane.currentRound,
+    currentMovementIndex: incomingLane.currentMovementIndex,
+    currentReps: incomingLane.currentReps,
+    noRepCount: incomingLane.noRepCount,
+    currentWeight,
+    lastTiebreakSeconds,
+    finishTimeSeconds: incomingLane.finishTimeSeconds,
+  };
+}

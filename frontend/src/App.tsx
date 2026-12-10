@@ -46,7 +46,7 @@ import {
   type ThemePreference,
 } from './lib/theme';
 import { computeClockOffsetMs, type LocalFallbackTimer } from './lib/timerEngine';
-import { sortBlocks, type LaneLiveCursor } from './lib/workoutEngine';
+import { reconcileServerLaneCursor, sortBlocks, type LaneLiveCursor } from './lib/workoutEngine';
 import type {
   ArenaResponse,
   EventConfigResponse,
@@ -136,6 +136,8 @@ export function App() {
   const [eventConfig, setEventConfig] = useState<EventConfigResponse | null>(null);
   const [arenas, setArenas] = useState<ArenaResponse[]>([]);
   const [workouts, setWorkouts] = useState<WorkoutResponse[]>([]);
+  const workoutsRef = useRef<WorkoutResponse[]>(workouts);
+  workoutsRef.current = workouts;
   const [heats, setHeats] = useState<HeatResponse[]>([]);
   const [judges, setJudges] = useState<JudgeResponse[]>([]);
   const judgesRef = useRef<JudgeResponse[]>(judges);
@@ -150,6 +152,10 @@ export function App() {
   const [localBlockCursors, setLocalBlockCursors] = useState<
     Record<string, Record<number, LaneLiveCursor>>
   >({});
+  const localBlockCursorsRef = useRef<Record<string, Record<number, LaneLiveCursor>>>(
+    localBlockCursors
+  );
+  localBlockCursorsRef.current = localBlockCursors;
   const lastLocalTapAtRef = useRef<Record<string, number>>({});
   const [localFallbackTimers, setLocalFallbackTimers] = useState<Record<number, LocalFallbackTimer>>({});
   const localFallbackTimersRef = useRef<Record<number, LocalFallbackTimer>>(localFallbackTimers);
@@ -301,7 +307,10 @@ export function App() {
         });
       }
       if (bundle.arenas.length) setArenas((cur) => (cur.length > 0 ? cur : bundle.arenas));
-      if (bundle.workouts.length) setWorkouts((cur) => (cur.length > 0 ? cur : bundle.workouts));
+      if (bundle.workouts.length) {
+        if (workoutsRef.current.length === 0) workoutsRef.current = bundle.workouts;
+        setWorkouts((cur) => (cur.length > 0 ? cur : bundle.workouts));
+      }
       if (bundle.heats.length) {
         for (const h of bundle.heats) {
           if (!latestHeatByIdRef.current[h.id]) latestHeatByIdRef.current[h.id] = h;
@@ -538,6 +547,7 @@ export function App() {
           }
         }
       }
+      if (changed) localBlockCursorsRef.current = next;
       return changed ? next : prev;
     });
 
@@ -595,7 +605,8 @@ export function App() {
       const isReset = incoming.timer.status === 'SCHEDULED' && !hadFallback;
 
       // Update local lane cursors unless the judge tapped locally within 900ms,
-      // has a queued offline update, or holds unsynced local fallback timer progress (AUD-5)
+      // has a queued offline update, or holds unsynced local fallback timer progress (AUD-5, AUD3-3)
+      const heatWorkout = workoutsRef.current.find((w) => w.id === incoming.workoutId) ?? null;
       setLocalCursors((prev) => {
         let changed = false;
         const next = { ...prev };
@@ -610,10 +621,13 @@ export function App() {
               hasUnsyncedLocalFallbackProgress(prev[key], l));
           if (preserveFallback) continue;
           if (isReset || (!hasQueued && !recentTap)) {
-            next[key] = laneToCursor(l);
+            next[key] = isReset
+              ? laneToCursor(l)
+              : reconcileServerLaneCursor(l, heatWorkout, localBlockCursorsRef.current[key]);
             changed = true;
           }
         }
+        if (changed) localCursorsRef.current = next;
         return changed ? next : prev;
       });
 
@@ -656,6 +670,7 @@ export function App() {
         setArenas(arenasRes.value);
       }
       if (workoutsRes.status === 'fulfilled') {
+        workoutsRef.current = workoutsRes.value;
         patch.workouts = workoutsRes.value;
         setWorkouts(workoutsRes.value);
       }
@@ -990,10 +1005,14 @@ export function App() {
     ]).then(([draft, blockDrafts, queued, savedFallbacks, cachedBundle]) => {
       if (cancelled) return;
       if (blockDrafts && Object.keys(blockDrafts).length > 0) {
-        setLocalBlockCursors((prev) => ({
-          ...prev,
-          [activeLaneKey]: { ...blockDrafts, ...(prev[activeLaneKey] ?? {}) },
-        }));
+        setLocalBlockCursors((prev) => {
+          const updated = {
+            ...prev,
+            [activeLaneKey]: { ...blockDrafts, ...(prev[activeLaneKey] ?? {}) },
+          };
+          localBlockCursorsRef.current = updated;
+          return updated;
+        });
       }
       if (!draft) return;
       // Do not clobber a tap that happened while IDB hydration was in flight
@@ -1057,8 +1076,9 @@ export function App() {
   const activeCursor: LaneLiveCursor | null = useMemo(() => {
     if (!activeHeat || !activeLane) return null;
     const key = `${activeHeat.id}:${activeLane.laneNumber}`;
-    return localCursors[key] ?? laneToCursor(activeLane);
-  }, [activeHeat, activeLane, localCursors]);
+    const base = localCursors[key] ?? activeLane;
+    return reconcileServerLaneCursor(base, activeWorkout, localBlockCursors[key]);
+  }, [activeHeat, activeLane, activeWorkout, localBlockCursors, localCursors]);
 
   // Compute next heat on the same lane when Lane Lock is enabled (AUD-17)
   const nextLockedHeat = useMemo(
@@ -1095,7 +1115,9 @@ export function App() {
             ...(currentBlock ? { [currentBlock.id]: next } : {}),
           };
           kvSet(`laneBlocks:${key}`, laneMap).catch(() => {});
-          return { ...prev, [key]: laneMap };
+          const updated = { ...prev, [key]: laneMap };
+          localBlockCursorsRef.current = updated;
+          return updated;
         });
       }
 
@@ -1515,6 +1537,7 @@ export function App() {
           seenNoteIdsRef.current.clear();
           localCursorsRef.current = {};
           setLocalCursors({});
+          localBlockCursorsRef.current = {};
           setLocalBlockCursors({});
           navigate({ name: 'login' }, true);
         }}
