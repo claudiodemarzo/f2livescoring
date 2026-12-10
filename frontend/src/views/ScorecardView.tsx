@@ -47,7 +47,7 @@ interface ScorecardViewProps {
   onGoNextLockedHeat?: (heatId: number, laneNumber: number) => void;
 }
 
-interface BlockDraft {
+export interface BlockDraft {
   outcome: ScoreOutcome;
   timeText: string;
   repsText: string;
@@ -57,6 +57,118 @@ interface BlockDraft {
   penaltySecondsText: string;
   noRepText: string;
   notes: string;
+}
+
+/**
+ * Backend ScoreService rejects ALL edits to UNDER_APPEAL scores (including ADMIN) with HTTP 409,
+ * whereas LOCKED scores may still be modified by an ADMIN (AUD3-6).
+ */
+export function isScoreReadOnlyForRole(
+  existingScore: Pick<ScoreResponse, 'status'> | null | undefined,
+  canAdmin: boolean
+): boolean {
+  if (!existingScore) return false;
+  if (existingScore.status === 'UNDER_APPEAL') return true;
+  if (existingScore.status === 'LOCKED' && !canAdmin) return true;
+  return false;
+}
+
+/**
+ * Validates only fields visible for the active outcome & block scoreType, preventing
+ * hidden stale inputs (e.g. repsText on TIME+COMPLETED/WEIGHT or tiebreakText on DNS/DNF/WD/DQ)
+ * from blocking submission or leaking into the submitted payload (AUD2-8, AUD3-5).
+ */
+export function buildScoreSubmissionPayload(args: {
+  locale: Locale;
+  scoreType: ReturnType<typeof resolveBlockScoreType>;
+  draft: BlockDraft;
+  participantId: number;
+  workoutBlockId: number;
+  heatLaneId: number;
+  judgeCode: string | null | undefined;
+  trackNoReps: boolean;
+  pinOverride: string | null;
+}): SubmitScoreRequest | string {
+  const { locale, scoreType, draft } = args;
+  const isTerminalNoScore = ['DNS', 'DNF', 'WD', 'DQ'].includes(draft.outcome);
+  let timeSeconds: number | null = null;
+  let reps: number | null = null;
+  let numericValue: number | null = null;
+  let tiebreakSeconds: number | null = null;
+
+  if (!isTerminalNoScore) {
+    if (scoreType === 'TIME') {
+      if (draft.outcome === 'COMPLETED') {
+        timeSeconds = parseTimeInputToSeconds(draft.timeText);
+        if (timeSeconds == null) {
+          return t(locale, 'invalidTime');
+        }
+      } else {
+        // TIME + CAPPED requires a valid integer rep count so backend computes CAP + remaining (AUD2-8)
+        const parsedReps = parseNonNegativeInt(draft.repsText);
+        if (parsedReps == null) return t(locale, 'invalidReps');
+        reps = parsedReps;
+      }
+    } else if (scoreType === 'REPS') {
+      const parsedReps = parseNonNegativeInt(draft.repsText);
+      if (parsedReps == null) return t(locale, 'invalidReps');
+      reps = parsedReps;
+    } else {
+      const num = parseNonNegativeDecimal(draft.numericText, 3, 9);
+      if (num == null) {
+        return t(locale, 'invalidNumeric');
+      }
+      numericValue = num;
+    }
+
+    if (draft.tiebreakText.trim()) {
+      tiebreakSeconds = parseTimeInputToSeconds(draft.tiebreakText);
+      if (tiebreakSeconds == null) {
+        return t(locale, 'invalidTiebreak');
+      }
+    }
+  }
+
+  let penaltyReps = 0;
+  if (draft.penaltyRepsText.trim()) {
+    const parsedPenReps = parseNonNegativeInt(draft.penaltyRepsText);
+    if (parsedPenReps == null) return t(locale, 'invalidPenaltyReps');
+    penaltyReps = parsedPenReps;
+  }
+
+  let penaltySeconds = 0;
+  if (draft.penaltySecondsText.trim()) {
+    const parsedPenSec = parseNonNegativeDecimal(draft.penaltySecondsText, 3, 7);
+    if (parsedPenSec == null) {
+      return t(locale, 'invalidPenaltySeconds');
+    }
+    penaltySeconds = parsedPenSec;
+  }
+
+  const showNoRepField = args.trackNoReps || Number(draft.noRepText) > 0;
+  let noRepCount = 0;
+  if (showNoRepField && draft.noRepText.trim()) {
+    const parsedNoReps = parseNonNegativeInt(draft.noRepText);
+    if (parsedNoReps == null) return t(locale, 'invalidNoRepCount');
+    noRepCount = parsedNoReps;
+  }
+
+  return {
+    participantId: args.participantId,
+    workoutBlockId: args.workoutBlockId,
+    heatLaneId: args.heatLaneId,
+    judgeCode: args.judgeCode || undefined,
+    outcome: draft.outcome,
+    timeSeconds,
+    reps,
+    numericValue,
+    tiebreakSeconds,
+    penaltyReps,
+    penaltySeconds,
+    noRepCount,
+    athletePin: args.pinOverride && args.pinOverride.trim() ? args.pinOverride.trim() : undefined,
+    notes: draft.notes.trim() || undefined,
+  };
 }
 
 function initialDraftForBlock(
@@ -258,11 +370,7 @@ export function ScorecardView({
   }
 
   const existingScore = existingByBlock[activeBlock.id];
-  const isScoreLockedForRole = Boolean(
-    existingScore &&
-      (existingScore.status === 'LOCKED' || existingScore.status === 'UNDER_APPEAL') &&
-      !session.canAdmin
-  );
+  const isScoreLockedForRole = isScoreReadOnlyForRole(existingScore, session.canAdmin);
 
   const draft =
     drafts[activeBlock.id] ??
@@ -290,94 +398,17 @@ export function ScorecardView({
   }
 
   function buildPayload(pinOverride: string | null): SubmitScoreRequest | string {
-    const isTerminalNoScore = ['DNS', 'DNF', 'WD', 'DQ'].includes(draft.outcome);
-    let timeSeconds: number | null = null;
-    let reps: number | null = null;
-    let numericValue: number | null = null;
-
-    if (!isTerminalNoScore) {
-      if (scoreType === 'TIME') {
-        if (draft.outcome === 'COMPLETED') {
-          timeSeconds = parseTimeInputToSeconds(draft.timeText);
-          if (timeSeconds == null) {
-            return t(locale, 'invalidTime');
-          }
-          if (draft.repsText.trim()) {
-            const parsedReps = parseNonNegativeInt(draft.repsText);
-            if (parsedReps == null) return t(locale, 'invalidReps');
-            reps = parsedReps;
-          }
-        } else {
-          // TIME + CAPPED requires a valid integer rep count so backend computes CAP + remaining (AUD2-8)
-          const parsedReps = parseNonNegativeInt(draft.repsText);
-          if (parsedReps == null) return t(locale, 'invalidReps');
-          reps = parsedReps;
-        }
-      } else if (scoreType === 'REPS') {
-        const parsedReps = parseNonNegativeInt(draft.repsText);
-        if (parsedReps == null) return t(locale, 'invalidReps');
-        reps = parsedReps;
-      } else {
-        const num = parseNonNegativeDecimal(draft.numericText, 3, 9);
-        if (num == null) {
-          return t(locale, 'invalidNumeric');
-        }
-        numericValue = num;
-        if (draft.repsText.trim()) {
-          const parsedReps = parseNonNegativeInt(draft.repsText);
-          if (parsedReps == null) return t(locale, 'invalidReps');
-          reps = parsedReps;
-        }
-      }
-    }
-
-    let tiebreakSeconds: number | null = null;
-    if (draft.tiebreakText.trim()) {
-      tiebreakSeconds = parseTimeInputToSeconds(draft.tiebreakText);
-      if (tiebreakSeconds == null) {
-        return t(locale, 'invalidTiebreak');
-      }
-    }
-
-    let penaltyReps = 0;
-    if (draft.penaltyRepsText.trim()) {
-      const parsedPenReps = parseNonNegativeInt(draft.penaltyRepsText);
-      if (parsedPenReps == null) return t(locale, 'invalidPenaltyReps');
-      penaltyReps = parsedPenReps;
-    }
-
-    let penaltySeconds = 0;
-    if (draft.penaltySecondsText.trim()) {
-      const parsedPenSec = parseNonNegativeDecimal(draft.penaltySecondsText, 3, 7);
-      if (parsedPenSec == null) {
-        return t(locale, 'invalidPenaltySeconds');
-      }
-      penaltySeconds = parsedPenSec;
-    }
-
-    let noRepCount = 0;
-    if (draft.noRepText.trim()) {
-      const parsedNoReps = parseNonNegativeInt(draft.noRepText);
-      if (parsedNoReps == null) return t(locale, 'invalidNoRepCount');
-      noRepCount = parsedNoReps;
-    }
-
-    return {
+    return buildScoreSubmissionPayload({
+      locale,
+      scoreType,
+      draft,
       participantId: lane.participantId!,
       workoutBlockId: activeBlock.id,
       heatLaneId: lane.id,
-      judgeCode: session.judgeCode || undefined,
-      outcome: draft.outcome,
-      timeSeconds,
-      reps,
-      numericValue,
-      tiebreakSeconds,
-      penaltyReps,
-      penaltySeconds,
-      noRepCount,
-      athletePin: pinOverride && pinOverride.trim() ? pinOverride.trim() : undefined,
-      notes: draft.notes.trim() || undefined,
-    };
+      judgeCode: session.judgeCode,
+      trackNoReps,
+      pinOverride,
+    });
   }
 
   async function submitWithPin(pin: string | null) {
