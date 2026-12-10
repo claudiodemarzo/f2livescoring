@@ -837,8 +837,8 @@ export function App() {
         setJudgeNotes((prev) => (prev.some((n) => n.id === created.id) ? prev : [created, ...prev]));
         return;
       } catch (err) {
-        if (err instanceof ApiError && err.isNetworkError) {
-          setServerReachable(false);
+        if (err instanceof ApiError && (err.isNetworkError || err.status >= 500 || err.status === 429)) {
+          if (err.isNetworkError) setServerReachable(false);
         } else {
           throw err;
         }

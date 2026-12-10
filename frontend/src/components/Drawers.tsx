@@ -41,6 +41,7 @@ export function JudgeNotesDrawer({
   const [message, setMessage] = useState('');
   const [pinned, setPinned] = useState(false);
   const [sending, setSending] = useState(false);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
   const visibleNotes = notes.filter((n) => {
     if (heatId != null && n.heatId != null && n.heatId !== heatId) return false;
@@ -57,11 +58,14 @@ export function JudgeNotesDrawer({
     e.preventDefault();
     const clean = message.trim();
     if (!clean || sending) return;
+    setErrorMsg(null);
     setSending(true);
     try {
       await onSendNote(clean, pinned);
       setMessage('');
       setPinned(false);
+    } catch (err) {
+      setErrorMsg(err instanceof Error && err.message ? err.message : t(locale, 'serverUnreachable'));
     } finally {
       setSending(false);
     }
@@ -126,11 +130,22 @@ export function JudgeNotesDrawer({
         onSubmit={handleSubmit}
         class="pb-safe border-t border-[var(--border-hairline)] bg-[var(--bg-surface)] p-3"
       >
+        {errorMsg && (
+          <div
+            role="alert"
+            class="mb-2 rounded-md border border-[var(--signal-danger)] bg-[var(--signal-danger-soft)] px-2.5 py-1.5 text-xs font-medium text-[var(--signal-danger)]"
+          >
+            {errorMsg}
+          </div>
+        )}
         <div class="flex gap-2">
           <input
             type="text"
             value={message}
-            onInput={(e) => setMessage((e.target as HTMLInputElement).value)}
+            onInput={(e) => {
+              setErrorMsg(null);
+              setMessage((e.target as HTMLInputElement).value);
+            }}
             placeholder={t(locale, 'notePlaceholder')}
             class="h-10 flex-1 rounded-md border border-[var(--border-strong)] bg-[var(--bg-recessed)] px-3 text-sm text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)]"
           />
@@ -200,7 +215,7 @@ export function SyncQueueDrawer({
     a.href = url;
     a.download = `f2-judge-backup-${new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-')}.json`;
     a.click();
-    URL.revokeObjectURL(url);
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
   }
 
   async function handleCopy() {
@@ -288,8 +303,9 @@ export function SyncQueueDrawer({
                   {isPinError && (
                     <div class="mt-2.5 flex gap-2">
                       <input
-                        type="text"
+                        type="password"
                         inputMode="numeric"
+                        autocomplete="off"
                         maxLength={4}
                         value={pinInputs[item.key] ?? ''}
                         onInput={(e) =>
@@ -303,7 +319,15 @@ export function SyncQueueDrawer({
                       />
                       <button
                         type="button"
-                        onClick={() => onFixScorePin(item.key, pinInputs[item.key] || null)}
+                        onClick={() => {
+                          const pinVal = pinInputs[item.key] || null;
+                          setPinInputs((prev) => {
+                            const next = { ...prev };
+                            delete next[item.key];
+                            return next;
+                          });
+                          onFixScorePin(item.key, pinVal);
+                        }}
                         class="btn-tactile h-9 rounded-md bg-[var(--accent)] px-3 text-xs font-semibold text-[var(--accent-ink)]"
                       >
                         {t(locale, 'editPinRetry')}
