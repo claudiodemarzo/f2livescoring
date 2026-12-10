@@ -379,6 +379,20 @@ export interface LiveCursorReduceResult {
 
 const MAX_UNDO_HISTORY = 40;
 
+function cursorsEqual(a: LaneLiveCursor, b: LaneLiveCursor): boolean {
+  return (
+    a.liveStatus === b.liveStatus &&
+    a.currentBlockIndex === b.currentBlockIndex &&
+    a.currentRound === b.currentRound &&
+    a.currentMovementIndex === b.currentMovementIndex &&
+    a.currentReps === b.currentReps &&
+    a.noRepCount === b.noRepCount &&
+    a.currentWeight === b.currentWeight &&
+    a.lastTiebreakSeconds === b.lastTiebreakSeconds &&
+    a.finishTimeSeconds === b.finishTimeSeconds
+  );
+}
+
 /**
  * Pure synchronous state reducer for live lane judging actions.
  * Used with mutable refs in JudgeLaneView so rapid same-frame bursts never drop taps.
@@ -406,6 +420,9 @@ export function reduceLaneCursor(
   switch (action.type) {
     case 'REP_DELTA': {
       const step = applyRepDelta(action.workout, cursor, action.delta, action.guidedEnabled);
+      if (cursorsEqual(cursor, step.nextCursor)) {
+        return { state, step, changed: false };
+      }
       return {
         state: { cursor: step.nextCursor, undoStack: nextUndo },
         step,
@@ -439,79 +456,61 @@ export function reduceLaneCursor(
         changed: true,
       };
     }
-    case 'TIEBREAK':
-      return {
-        state: {
-          cursor: {
-            ...cursor,
-            liveStatus: cursor.liveStatus === 'WAITING' ? 'ACTIVE' : cursor.liveStatus,
-            lastTiebreakSeconds: action.seconds,
-          },
-          undoStack: nextUndo,
-        },
-        changed: true,
+    case 'TIEBREAK': {
+      const nextCursor: LaneLiveCursor = {
+        ...cursor,
+        liveStatus: cursor.liveStatus === 'WAITING' ? 'ACTIVE' : cursor.liveStatus,
+        lastTiebreakSeconds: action.seconds,
       };
-    case 'FINISH':
-      return {
-        state: {
-          cursor: {
-            ...cursor,
-            liveStatus: 'FINISHED',
-            finishTimeSeconds: action.seconds,
-          },
-          undoStack: nextUndo,
-        },
-        changed: true,
+      if (cursorsEqual(cursor, nextCursor)) return { state, changed: false };
+      return { state: { cursor: nextCursor, undoStack: nextUndo }, changed: true };
+    }
+    case 'FINISH': {
+      const nextCursor: LaneLiveCursor = {
+        ...cursor,
+        liveStatus: 'FINISHED',
+        finishTimeSeconds: action.seconds,
       };
-    case 'CAP':
-      return {
-        state: {
-          cursor: {
-            ...cursor,
-            liveStatus: 'CAPPED',
-            finishTimeSeconds: null,
-          },
-          undoStack: nextUndo,
-        },
-        changed: true,
+      if (cursorsEqual(cursor, nextCursor)) return { state, changed: false };
+      return { state: { cursor: nextCursor, undoStack: nextUndo }, changed: true };
+    }
+    case 'CAP': {
+      const nextCursor: LaneLiveCursor = {
+        ...cursor,
+        liveStatus: 'CAPPED',
+        finishTimeSeconds: null,
       };
-    case 'SET_STATUS':
-      return {
-        state: {
-          cursor: {
-            ...cursor,
-            liveStatus: action.liveStatus,
-            finishTimeSeconds: action.liveStatus === 'FINISHED' ? cursor.finishTimeSeconds : null,
-          },
-          undoStack: nextUndo,
-        },
-        changed: true,
+      if (cursorsEqual(cursor, nextCursor)) return { state, changed: false };
+      return { state: { cursor: nextCursor, undoStack: nextUndo }, changed: true };
+    }
+    case 'SET_STATUS': {
+      const nextCursor: LaneLiveCursor = {
+        ...cursor,
+        liveStatus: action.liveStatus,
+        finishTimeSeconds: action.liveStatus === 'FINISHED' ? cursor.finishTimeSeconds : null,
       };
-    case 'SET_ROUND':
-      return {
-        state: {
-          cursor: {
-            ...cursor,
-            currentRound: Math.max(1, cursor.currentRound + action.delta),
-          },
-          undoStack: nextUndo,
-        },
-        changed: true,
+      if (cursorsEqual(cursor, nextCursor)) return { state, changed: false };
+      return { state: { cursor: nextCursor, undoStack: nextUndo }, changed: true };
+    }
+    case 'SET_ROUND': {
+      const nextCursor: LaneLiveCursor = {
+        ...cursor,
+        currentRound: Math.max(1, cursor.currentRound + action.delta),
       };
+      if (cursorsEqual(cursor, nextCursor)) return { state, changed: false };
+      return { state: { cursor: nextCursor, undoStack: nextUndo }, changed: true };
+    }
     case 'SET_MOVEMENT': {
       const maxIdx = Math.max(0, action.maxMovementIndex);
-      return {
-        state: {
-          cursor: {
-            ...cursor,
-            currentMovementIndex: Math.max(0, Math.min(maxIdx, cursor.currentMovementIndex + action.delta)),
-          },
-          undoStack: nextUndo,
-        },
-        changed: true,
+      const nextCursor: LaneLiveCursor = {
+        ...cursor,
+        currentMovementIndex: Math.max(0, Math.min(maxIdx, cursor.currentMovementIndex + action.delta)),
       };
+      if (cursorsEqual(cursor, nextCursor)) return { state, changed: false };
+      return { state: { cursor: nextCursor, undoStack: nextUndo }, changed: true };
     }
     case 'REPLACE_CURSOR':
+      if (cursorsEqual(cursor, action.nextCursor)) return { state, changed: false };
       return {
         state: {
           cursor: action.nextCursor,

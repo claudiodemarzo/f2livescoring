@@ -224,4 +224,45 @@ describe('workoutEngine', () => {
     );
     expect(clampedSnap.currentMovement?.movementName).toBe('Air Squats');
   });
+
+  it('does not push no-op actions onto undoStack at 0 reps or targetTotalReps cap (AUD2-7)', () => {
+    let state: LiveCursorHistoryState = { cursor: baseCursor({ currentReps: 0 }), undoStack: [] };
+
+    // Decrementing at 0 reps is a no-op -> undoStack stays empty
+    const dec0 = reduceLaneCursor(state, {
+      type: 'REP_DELTA',
+      workout: AMRAP_WORKOUT,
+      delta: -1,
+      guidedEnabled: true,
+    });
+    expect(dec0.changed).toBe(false);
+    expect(dec0.state.undoStack).toHaveLength(0);
+
+    // On FOR_TIME capped at 90/90, extra +1 taps do not push duplicates onto undoStack
+    state = { cursor: baseCursor({ currentReps: 89, currentMovementIndex: 5 }), undoStack: [] };
+    state = reduceLaneCursor(state, {
+      type: 'REP_DELTA',
+      workout: FOR_TIME_WORKOUT,
+      delta: 1,
+      guidedEnabled: true,
+    }).state;
+    expect(state.cursor.currentReps).toBe(90);
+    expect(state.undoStack).toHaveLength(1);
+
+    for (let i = 0; i < 3; i++) {
+      const capped = reduceLaneCursor(state, {
+        type: 'REP_DELTA',
+        workout: FOR_TIME_WORKOUT,
+        delta: 1,
+        guidedEnabled: true,
+      });
+      expect(capped.changed).toBe(false);
+      state = capped.state;
+    }
+    expect(state.undoStack).toHaveLength(1);
+
+    // A single UNDO immediately reverts 90 -> 89
+    state = reduceLaneCursor(state, { type: 'UNDO' }).state;
+    expect(state.cursor.currentReps).toBe(89);
+  });
 });

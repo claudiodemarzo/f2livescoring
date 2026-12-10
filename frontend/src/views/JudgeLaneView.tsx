@@ -248,6 +248,7 @@ export function JudgeLaneView({
   }
 
   function handleUndo() {
+    if (!judgingUnlocked) return;
     const result = dispatchAction({ type: 'UNDO' });
     if (!result.changed) return;
     triggerHaptic('rep', prefs.hapticsEnabled);
@@ -554,8 +555,9 @@ export function JudgeLaneView({
                 <button
                   key={b.id}
                   type="button"
+                  disabled={isCompletedHeat}
                   onClick={() => {
-                    if (idx === cursorRef.current.currentBlockIndex) return;
+                    if (isCompletedHeat || idx === cursorRef.current.currentBlockIndex) return;
                     const switched = switchBlockCursor(
                       workout,
                       cursorRef.current,
@@ -569,7 +571,7 @@ export function JudgeLaneView({
                       nextCursor: switched.nextCursor,
                     });
                   }}
-                  class={`btn-tactile font-tabular h-9 rounded-md border px-3 text-xs font-bold ${
+                  class={`btn-tactile font-tabular h-9 rounded-md border px-3 text-xs font-bold disabled:opacity-50 ${
                     idx === cursor.currentBlockIndex
                       ? 'border-[var(--accent)] bg-[var(--accent)] text-[var(--accent-ink)]'
                       : 'border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--ink-secondary)]'
@@ -889,7 +891,7 @@ export function JudgeLaneView({
 
               <button
                 type="button"
-                disabled={undoStack.length === 0}
+                disabled={!judgingUnlocked || undoStack.length === 0}
                 onClick={handleUndo}
                 class="pad-key flex h-12 w-full items-center justify-center gap-1.5 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-elevated)] text-xs font-bold tracking-wider uppercase text-[var(--ink-secondary)] disabled:opacity-35"
               >
@@ -956,7 +958,7 @@ export function JudgeLaneView({
 
                   <button
                     type="button"
-                    disabled={undoStack.length === 0}
+                    disabled={!judgingUnlocked || undoStack.length === 0}
                     onClick={handleUndo}
                     class="pad-key flex h-14 items-center justify-center gap-1.5 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] text-xs font-bold tracking-wider uppercase text-[var(--ink-secondary)] disabled:opacity-35"
                   >
