@@ -14,6 +14,7 @@ export interface StompManagerCallbacks {
   onHeatUpdate: (heat: HeatResponse) => void;
   onJudgeNote: (note: JudgeNoteResponse) => void;
   onAuthError?: (message: string) => void;
+  onTransportDrop?: () => void;
 }
 
 export function buildWsUrl(serverUrl: string): string {
@@ -79,6 +80,7 @@ export class F2StompManager {
         this.heatSub = null;
         this.notesSub = null;
         this.setState(client.active ? 'connecting' : 'disconnected');
+        this.callbacks.onTransportDrop?.();
       },
       onStompError: (frame) => {
         if (this.client !== client) return;
@@ -104,6 +106,11 @@ export class F2StompManager {
     const old = this.client;
     this.client = null;
     if (old) {
+      try {
+        old.webSocket?.close();
+      } catch {
+        // ignore close errors on half-open sockets
+      }
       old.deactivate();
     }
     this.setState('disconnected');

@@ -161,6 +161,8 @@ export function App() {
   );
   const [wsState, setWsState] = useState<WsConnectionState>('disconnected');
   const effectiveOnline = wsState === 'connected' || serverReachable;
+  const effectiveOnlineRef = useRef(effectiveOnline);
+  effectiveOnlineRef.current = effectiveOnline;
   const [outbox, setOutbox] = useState<OutboxItem[]>([]);
   const [receipts, setReceipts] = useState<LocalReceiptRecord[]>([]);
   const [refreshing, setRefreshing] = useState(false);
@@ -241,6 +243,9 @@ export function App() {
     const onOffline = () => {
       setIsBrowserOnline(false);
       setServerReachable(false);
+      effectiveOnlineRef.current = false;
+      // Immediately tear down half-open WebSocket so live taps queue to outbox instead of dropping (E2E2-1)
+      stompRef.current?.disconnect();
     };
     const onStorage = (e: StorageEvent) => {
       if (e.key === 'f2.color-scheme') {
@@ -623,6 +628,11 @@ export function App() {
       onAuthError: () => {
         setAuthRequired(true);
       },
+      onTransportDrop: () => {
+        // Server stopped or unreachable while Wi-Fi may still be up: expose OFFLINE + local fallback timer (AUD2-4)
+        setServerReachable(false);
+        effectiveOnlineRef.current = false;
+      },
     });
     stompRef.current = mgr;
     // Always attempt LAN server connection & initial refresh even when navigator.onLine is false (E2E-2)
@@ -789,9 +799,10 @@ export function App() {
         judgeCode: session.judgeCode || undefined,
       };
 
-      // Send immediately via STOMP if connected, otherwise coalesce into IndexedDB outbox
+      // Send immediately via STOMP if transport is live & reachable, otherwise coalesce into IndexedDB outbox (E2E2-1)
       const sentWs = Boolean(
-        stompRef.current?.publishLaneUpdate(activeHeat.id, activeLane.laneNumber, payload)
+        effectiveOnlineRef.current &&
+          stompRef.current?.publishLaneUpdate(activeHeat.id, activeLane.laneNumber, payload)
       );
 
       const liveOutboxKey = `live:${activeHeat.id}:${activeLane.laneNumber}`;
@@ -836,7 +847,7 @@ export function App() {
       judgeCode: session.judgeCode || undefined,
     };
 
-    if (effectiveOnline && api) {
+    if (api && !session.offlineOnly) {
       try {
         const created = await api.postJudgeNote(payload);
         seenNoteIdsRef.current.add(created.id);
@@ -845,7 +856,12 @@ export function App() {
         return;
       } catch (err) {
         if (err instanceof ApiError && (err.isNetworkError || err.status >= 500 || err.status === 429)) {
-          if (err.isNetworkError) setServerReachable(false);
+          if (err.isNetworkError) {
+            setServerReachable(false);
+            effectiveOnlineRef.current = false;
+          }
+        } else if (err instanceof ApiError && err.status === 401) {
+          setAuthRequired(true);
         } else {
           throw err;
         }
