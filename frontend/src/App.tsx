@@ -688,9 +688,44 @@ export function App() {
         }
         // Await reset-heat purge and fallback promotion BEFORE refreshAllData returns so subsequent outbox flush never races (E2E3-1, E2E3-2)
         await purgeResetHeatsState(heatsRes.value);
+        if (sessionGenRef.current !== reqGen) return;
         await Promise.all(
           heatsRes.value.map((h) => promoteFallbackProgressForHeat(h, { skipAutoFlush: true }))
         );
+        if (sessionGenRef.current !== reqGen) return;
+
+        // Reconcile cached localCursors for non-SCHEDULED heats so lanes updated by other judges aren't masked (AUD3-7)
+        const now = Date.now();
+        setLocalCursors((prev) => {
+          let changed = false;
+          const next = { ...prev };
+          for (const h of heatsRes.value) {
+            if (h.timer.status === 'SCHEDULED') continue;
+            const hadFallback = Boolean(
+              localFallbackTimersRef.current[h.id] ||
+                promotingFallbackHeatsRef.current.has(h.id)
+            );
+            const heatWorkout = workoutsRef.current.find((w) => w.id === h.workoutId) ?? null;
+            for (const l of h.lanes) {
+              const key = `${h.id}:${l.laneNumber}`;
+              if (!next[key]) continue;
+              const hasQueued = outboxRef.current.some((i) => i.key === `live:${key}`);
+              const recentTap = now - (lastLocalTapAtRef.current[key] ?? 0) < 900;
+              const preserveFallback =
+                hadFallback &&
+                (h.timer.status === 'WARMUP' || hasUnsyncedLocalFallbackProgress(prev[key], l));
+              if (hasQueued || recentTap || preserveFallback) continue;
+              next[key] = reconcileServerLaneCursor(
+                l,
+                heatWorkout,
+                localBlockCursorsRef.current[key]
+              );
+              changed = true;
+            }
+          }
+          if (changed) localCursorsRef.current = next;
+          return changed ? next : prev;
+        });
       }
       if (judgesRes.status === 'fulfilled') {
         patch.judges = judgesRes.value;
@@ -714,6 +749,7 @@ export function App() {
 
       const syncedAt = new Date().toISOString();
       const merged = await mergeAndSaveCachedBundle(patch, syncedAt);
+      if (sessionGenRef.current !== reqGen) return;
       if (merged?.lastSyncedAt) {
         setLastSyncedAt(merged.lastSyncedAt);
         setServerReachable(true);
@@ -742,17 +778,20 @@ export function App() {
       pendingFlushRef.current = true;
       return;
     }
+    const reqGen = sessionGenRef.current;
     syncingOutboxRef.current = true;
     try {
       do {
         pendingFlushRef.current = false;
         const currentQueue = await listOutbox();
+        if (sessionGenRef.current !== reqGen) break;
         if (!currentQueue.some((i) => i.status === 'pending')) {
           setOutbox(currentQueue);
           break;
         }
         setSyncingOutbox(true);
         const res = await flushOutbox(api);
+        if (sessionGenRef.current !== reqGen) break;
         if (res.authRequired) {
           setAuthRequired(true);
         } else if (res.syncedCount > 0) {
@@ -772,6 +811,8 @@ export function App() {
           listOutbox(),
           loadLocalReceipts(),
         ]);
+        if (sessionGenRef.current !== reqGen) break;
+        outboxRef.current = updatedQueue;
         setOutbox(updatedQueue);
         setReceipts(updatedReceipts);
         if (res.authRequired || res.syncedCount === 0) break;

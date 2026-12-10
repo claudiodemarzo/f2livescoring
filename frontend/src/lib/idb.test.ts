@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { clearMemoryForTests, kvGet, kvSet, outboxGetAll, outboxPut } from './idb';
+import { clearMemoryForTests, kvDelete, kvGet, kvSet, outboxDelete, outboxGetAll, outboxPut } from './idb';
 
 describe('idb resilience (AUD-16)', () => {
   beforeEach(async () => {
@@ -142,5 +142,63 @@ describe('idb resilience (AUD-16)', () => {
     const all = await outboxGetAll<{ key: string; summaryText: string }>();
     expect(all).toHaveLength(1);
     expect(all[0].key).toBe('score:10:20');
+  });
+
+  it('preserves memory fallback writes and deletes after transient openDb() null/onblocked recovery (AUD3-7)', async () => {
+    let openCalls = 0;
+    const mockDb = {
+      onclose: null as null | (() => void),
+      onversionchange: null as null | (() => void),
+      close: vi.fn(),
+      transaction: vi.fn(() => ({
+        oncomplete: null,
+        onerror: null,
+        onabort: null,
+        objectStore: () => ({
+          get: (key: string) => {
+            const req: Record<string, unknown> = {
+              result: key === 'deleted:key' ? 'stale-in-db' : undefined,
+            };
+            queueMicrotask(() => (req.onsuccess as (() => void) | null)?.());
+            return req;
+          },
+          getAll: () => {
+            const req: Record<string, unknown> = {
+              result: [{ key: 'live:deleted', summaryText: 'stale' }],
+            };
+            queueMicrotask(() => (req.onsuccess as (() => void) | null)?.());
+            return req;
+          },
+        }),
+      })),
+    };
+
+    vi.stubGlobal('indexedDB', {
+      open: vi.fn(() => {
+        openCalls++;
+        const req: Record<string, unknown> = {};
+        if (openCalls <= 4) {
+          // Transient onblocked during initial writes/deletes
+          queueMicrotask(() => (req.onblocked as (() => void) | null)?.());
+        } else {
+          req.result = mockDb;
+          queueMicrotask(() => (req.onsuccess as (() => void) | null)?.());
+        }
+        return req;
+      }),
+    });
+
+    // Writes & deletes during transient openDb() === null
+    await outboxPut({ key: 'score:99:1', summaryText: '03:55' });
+    await outboxDelete('live:deleted');
+    await kvSet('draft:1:1', { currentReps: 12 });
+    await kvDelete('deleted:key');
+
+    // Subsequent reads after IDB recovers must still merge memory-only writes & hide deleted keys
+    const all = await outboxGetAll<{ key: string; summaryText: string }>();
+    expect(all).toHaveLength(1);
+    expect(all[0].key).toBe('score:99:1');
+    expect(await kvGet<{ currentReps: number }>('draft:1:1')).toEqual({ currentReps: 12 });
+    expect(await kvGet<string>('deleted:key')).toBeNull();
   });
 });

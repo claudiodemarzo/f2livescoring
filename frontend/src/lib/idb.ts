@@ -96,7 +96,10 @@ export async function kvSet<T>(key: string, value: T): Promise<void> {
   memoryKv.set(key, value);
   failedKvDeletes.delete(key);
   const db = await openDb();
-  if (!db) return;
+  if (!db) {
+    failedKvWrites.add(key);
+    return;
+  }
   return new Promise((resolve) => {
     try {
       const tx = db.transaction(STORE_KV, 'readwrite');
@@ -125,7 +128,10 @@ export async function kvDelete(key: string): Promise<void> {
   memoryKv.delete(key);
   failedKvWrites.delete(key);
   const db = await openDb();
-  if (!db) return;
+  if (!db) {
+    failedKvDeletes.add(key);
+    return;
+  }
   return new Promise((resolve) => {
     try {
       const tx = db.transaction(STORE_KV, 'readwrite');
@@ -190,7 +196,10 @@ export async function outboxPut<T extends { key: string }>(item: T): Promise<voi
   memoryOutbox.set(item.key, item);
   failedOutboxDeletes.delete(item.key);
   const db = await openDb();
-  if (!db) return;
+  if (!db) {
+    failedOutboxWrites.add(item.key);
+    return;
+  }
   return new Promise((resolve) => {
     try {
       const tx = db.transaction(STORE_OUTBOX, 'readwrite');
@@ -219,7 +228,10 @@ export async function outboxDelete(key: string): Promise<void> {
   memoryOutbox.delete(key);
   failedOutboxWrites.delete(key);
   const db = await openDb();
-  if (!db) return;
+  if (!db) {
+    failedOutboxDeletes.add(key);
+    return;
+  }
   return new Promise((resolve) => {
     try {
       const tx = db.transaction(STORE_OUTBOX, 'readwrite');
