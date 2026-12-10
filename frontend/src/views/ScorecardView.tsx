@@ -300,9 +300,6 @@ export function ScorecardView({
 
     setSubmitting(true);
     try {
-      if (!isOnline) {
-        throw new ApiError('Offline', 0, true);
-      }
       const saved = await api.submitScore(built);
       await removeOutboxItem(`score:${built.participantId}:${built.workoutBlockId}`);
       setExistingByBlock((prev) => ({ ...prev, [activeBlock.id]: saved }));
@@ -327,7 +324,7 @@ export function ScorecardView({
       setAthletePin('');
       onSubmitted();
     } catch (err) {
-      if (err instanceof ApiError && (err.isNetworkError || err.status >= 500)) {
+      if (err instanceof ApiError && (err.isNetworkError || err.status >= 500 || err.status === 429)) {
         // Offline-first fallback: persist in outbox so judge never loses a scorecard
         await enqueueScoreSubmission({
           heatId: heat.id,

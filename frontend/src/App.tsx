@@ -147,7 +147,11 @@ export function App() {
   const [isBrowserOnline, setIsBrowserOnline] = useState(() =>
     typeof navigator !== 'undefined' ? navigator.onLine : true
   );
+  const [serverReachable, setServerReachable] = useState(() =>
+    typeof navigator !== 'undefined' ? navigator.onLine : true
+  );
   const [wsState, setWsState] = useState<WsConnectionState>('disconnected');
+  const effectiveOnline = wsState === 'connected' || serverReachable;
   const [outbox, setOutbox] = useState<OutboxItem[]>([]);
   const [receipts, setReceipts] = useState<LocalReceiptRecord[]>([]);
   const [refreshing, setRefreshing] = useState(false);
@@ -208,8 +212,14 @@ export function App() {
 
   // Cross-tab theme storage sync & online/offline events & PWA install capture
   useEffect(() => {
-    const onOnline = () => setIsBrowserOnline(true);
-    const onOffline = () => setIsBrowserOnline(false);
+    const onOnline = () => {
+      setIsBrowserOnline(true);
+      setServerReachable(true);
+    };
+    const onOffline = () => {
+      setIsBrowserOnline(false);
+      setServerReachable(false);
+    };
     const onStorage = (e: StorageEvent) => {
       if (e.key === 'f2.color-scheme') {
         const next = getStoredThemePreference();
@@ -435,6 +445,17 @@ export function App() {
       const merged = await mergeAndSaveCachedBundle(patch, syncedAt);
       if (merged?.lastSyncedAt) {
         setLastSyncedAt(merged.lastSyncedAt);
+        setServerReachable(true);
+      } else {
+        const allNetworkErrors = [cfgRes, arenasRes, workoutsRes, heatsRes, judgesRes, notesRes].every(
+          (r) => r.status === 'rejected' && (!(r.reason instanceof ApiError) || r.reason.isNetworkError)
+        );
+        if (allNetworkErrors) {
+          setServerReachable(false);
+        } else {
+          // Server responded with an HTTP error (e.g. 401/403), meaning LAN server IS reachable
+          setServerReachable(true);
+        }
       }
     } finally {
       setRefreshing(false);
@@ -498,6 +519,7 @@ export function App() {
       onStatusChange: (st) => {
         setWsState(st);
         if (st === 'connected') {
+          setServerReachable(true);
           runOutboxFlushRef.current();
         }
       },
@@ -510,10 +532,9 @@ export function App() {
       },
     });
     stompRef.current = mgr;
-    if (isBrowserOnline) {
-      mgr.connect(session.serverUrl, session.apiKey, session.judgeCode);
-      refreshAllData();
-    }
+    // Always attempt LAN server connection & initial refresh even when navigator.onLine is false (E2E-2)
+    mgr.connect(session.serverUrl, session.apiKey, session.judgeCode);
+    refreshAllData();
 
     return () => {
       mgr.disconnect();
@@ -532,14 +553,14 @@ export function App() {
 
   // Periodic background outbox retry every 12s while pending items exist
   useEffect(() => {
-    if (!session || !isBrowserOnline) return;
+    if (!session || !effectiveOnline) return;
     const id = window.setInterval(() => {
       if (outboxRef.current.some((i) => i.status === 'pending')) {
         runOutboxFlush();
       }
     }, 12_000);
     return () => window.clearInterval(id);
-  }, [isBrowserOnline, runOutboxFlush, session]);
+  }, [effectiveOnline, runOutboxFlush, session]);
 
   // Watch active heat topic over STOMP
   const activeHeatId =
@@ -549,13 +570,20 @@ export function App() {
 
   useEffect(() => {
     stompRef.current?.watchHeat(activeHeatId);
-    if (activeHeatId != null && api && isBrowserOnline) {
+    if (activeHeatId != null && api && effectiveOnline) {
       api
         .getHeat(activeHeatId)
-        .then(mergeHeatFromServer)
-        .catch(() => {});
+        .then((h) => {
+          setServerReachable(true);
+          mergeHeatFromServer(h);
+        })
+        .catch((err) => {
+          if (err instanceof ApiError && err.isNetworkError) {
+            setServerReachable(false);
+          }
+        });
     }
-  }, [activeHeatId, api, isBrowserOnline, mergeHeatFromServer]);
+  }, [activeHeatId, api, effectiveOnline, mergeHeatFromServer]);
 
   // Hydrate persisted lane draft when opening a lane
   const activeLaneKey =
@@ -681,9 +709,9 @@ export function App() {
       };
 
       // Send immediately via STOMP if connected, otherwise coalesce into IndexedDB outbox
-      const sentWs =
-        isBrowserOnline &&
-        stompRef.current?.publishLaneUpdate(activeHeat.id, activeLane.laneNumber, payload);
+      const sentWs = Boolean(
+        stompRef.current?.publishLaneUpdate(activeHeat.id, activeLane.laneNumber, payload)
+      );
 
       const liveOutboxKey = `live:${activeHeat.id}:${activeLane.laneNumber}`;
       if (sentWs) {
@@ -697,7 +725,7 @@ export function App() {
         setOutbox(await listOutbox());
       }
     },
-    [activeHeat, activeLane, activeWorkout, isBrowserOnline, session]
+    [activeHeat, activeLane, activeWorkout, session]
   );
 
   // Guard leaving an active heat lane accidentally
@@ -727,13 +755,18 @@ export function App() {
       judgeCode: session.judgeCode || undefined,
     };
 
-    if (isBrowserOnline && api) {
+    if (effectiveOnline && api) {
       try {
         const created = await api.postJudgeNote(payload);
+        setServerReachable(true);
         setJudgeNotes((prev) => (prev.some((n) => n.id === created.id) ? prev : [created, ...prev]));
         return;
       } catch (err) {
-        if (!(err instanceof ApiError && err.isNetworkError)) throw err;
+        if (err instanceof ApiError && err.isNetworkError) {
+          setServerReachable(false);
+        } else {
+          throw err;
+        }
       }
     }
 
@@ -796,7 +829,7 @@ export function App() {
         eventConfig={eventConfig}
         session={session}
         wsState={wsState}
-        isBrowserOnline={isBrowserOnline}
+        isBrowserOnline={effectiveOnline}
         pendingCount={pendingCount}
         conflictCount={conflictCount}
         themePref={themePref}
@@ -829,6 +862,7 @@ export function App() {
           onAuthenticated={(newSession, loadedJudges) => {
             saveSession(newSession);
             setSession(newSession);
+            setServerReachable(true);
             if (loadedJudges.length > 0) setJudges(loadedJudges);
             navigate({ name: 'heats' }, true);
           }}
@@ -897,7 +931,7 @@ export function App() {
           liveCursor={activeCursor}
           blockCursors={activeBlockCursors}
           trackNoReps={prefs.trackNoReps}
-          isOnline={isBrowserOnline}
+          isOnline={effectiveOnline}
           api={api}
           nextLockedHeat={nextLockedHeat}
           onSubmitted={async () => {
@@ -922,7 +956,7 @@ export function App() {
           blockCursors={activeBlockCursors}
           clockOffsetMs={clockOffsetMs}
           prefs={prefs}
-          isOnline={isBrowserOnline}
+          isOnline={effectiveOnline}
           canHeadJudge={session.canHeadJudge}
           localFallbackTimer={localFallbackTimers[activeHeat.id] ?? null}
           nextLockedHeat={nextLockedHeat}

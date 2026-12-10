@@ -57,8 +57,8 @@ export function TopBar({
   onOpenSettings,
 }: TopBarProps) {
   const renderedTheme = resolveTheme(themePref);
-  const isLive = isBrowserOnline && wsState === 'connected';
-  const isConnecting = isBrowserOnline && wsState === 'connecting';
+  const isLive = wsState === 'connected';
+  const isConnecting = wsState === 'connecting' && isBrowserOnline;
 
   const statusTone =
     conflictCount > 0
