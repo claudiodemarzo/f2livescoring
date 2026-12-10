@@ -3,7 +3,11 @@ import { ApiError, type F2ApiClient } from '../lib/api';
 import { t, type Locale } from '../lib/i18n';
 import type { SessionConfig } from '../lib/session';
 import { enqueueScoreSubmission, recordLocalReceipt, removeOutboxItem } from '../lib/syncEngine';
-import { formatSeconds, parseTimeInputToSeconds } from '../lib/timerEngine';
+import {
+  formatSeconds,
+  parseNonNegativeDecimal,
+  parseTimeInputToSeconds,
+} from '../lib/timerEngine';
 import {
   resolveBlockScoreType,
   sortBlocks,
@@ -281,9 +285,7 @@ export function ScorecardView({
         if (draft.outcome === 'COMPLETED') {
           timeSeconds = parseTimeInputToSeconds(draft.timeText);
           if (timeSeconds == null) {
-            return locale === 'it'
-              ? 'Inserisci un tempo valido (MM:SS o MM:SS.cc).'
-              : 'Enter a valid completion time (MM:SS or MM:SS.cc).';
+            return t(locale, 'invalidTime');
           }
         }
         if (draft.repsText.trim()) {
@@ -292,9 +294,9 @@ export function ScorecardView({
       } else if (scoreType === 'REPS') {
         reps = Math.max(0, parseInt(draft.repsText || '0', 10) || 0);
       } else {
-        const num = Number(draft.numericText);
-        if (!Number.isFinite(num) || num < 0) {
-          return locale === 'it' ? 'Inserisci un valore numerico valido.' : 'Enter a valid numeric value.';
+        const num = parseNonNegativeDecimal(draft.numericText, 3, 9);
+        if (num == null) {
+          return t(locale, 'invalidNumeric');
         }
         numericValue = num;
         if (draft.repsText.trim()) {
@@ -303,9 +305,22 @@ export function ScorecardView({
       }
     }
 
-    const tiebreakSeconds = draft.tiebreakText.trim()
-      ? parseTimeInputToSeconds(draft.tiebreakText)
-      : null;
+    let tiebreakSeconds: number | null = null;
+    if (draft.tiebreakText.trim()) {
+      tiebreakSeconds = parseTimeInputToSeconds(draft.tiebreakText);
+      if (tiebreakSeconds == null) {
+        return t(locale, 'invalidTiebreak');
+      }
+    }
+
+    let penaltySeconds = 0;
+    if (draft.penaltySecondsText.trim()) {
+      const parsedPenSec = parseNonNegativeDecimal(draft.penaltySecondsText, 3, 7);
+      if (parsedPenSec == null) {
+        return t(locale, 'invalidPenaltySeconds');
+      }
+      penaltySeconds = parsedPenSec;
+    }
 
     return {
       participantId: lane.participantId!,
@@ -318,7 +333,7 @@ export function ScorecardView({
       numericValue,
       tiebreakSeconds,
       penaltyReps: Math.max(0, parseInt(draft.penaltyRepsText || '0', 10) || 0),
-      penaltySeconds: Math.max(0, Number(draft.penaltySecondsText || '0') || 0),
+      penaltySeconds,
       noRepCount: Math.max(0, parseInt(draft.noRepText || '0', 10) || 0),
       athletePin: pinOverride && pinOverride.trim() ? pinOverride.trim() : undefined,
       notes: draft.notes.trim() || undefined,

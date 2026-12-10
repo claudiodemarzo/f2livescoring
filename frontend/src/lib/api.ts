@@ -35,6 +35,21 @@ export interface ApiClientConfig {
   judgeCode?: string;
 }
 
+export function formatApiErrorMessage(
+  errorPayload: ApiErrorDto | null,
+  status: number,
+  statusText: string
+): string {
+  const base = errorPayload?.message || `HTTP ${status} ${statusText}`;
+  if (errorPayload?.fieldErrors && Object.keys(errorPayload.fieldErrors).length > 0) {
+    const details = Object.entries(errorPayload.fieldErrors)
+      .map(([field, msg]) => `${field}: ${msg}`)
+      .join('; ');
+    return `${base} (${details})`;
+  }
+  return base;
+}
+
 export class F2ApiClient {
   private readonly baseUrl: string;
   private readonly apiKey: string;
@@ -83,7 +98,7 @@ export class F2ApiClient {
         } catch {
           // non-JSON error
         }
-        const message = errorPayload?.message || `HTTP ${res.status} ${res.statusText}`;
+        const message = formatApiErrorMessage(errorPayload, res.status, res.statusText);
         throw new ApiError(message, res.status, false, errorPayload);
       }
 

@@ -105,6 +105,7 @@ export function projectHeatTimer(
 }
 
 export function formatClockMs(ms: number, showCentiseconds = false): string {
+  if (!Number.isFinite(ms)) return '00:00';
   const negative = ms < 0;
   const absMs = Math.abs(ms);
   const totalSeconds = negative ? Math.ceil(absMs / 1000) : Math.floor(absMs / 1000);
@@ -122,40 +123,65 @@ export function formatClockMs(ms: number, showCentiseconds = false): string {
 }
 
 export function formatSeconds(seconds: number | null | undefined, showDecimals = false): string {
-  if (seconds == null || Number.isNaN(seconds)) return '--:--';
+  if (seconds == null || !Number.isFinite(seconds)) return '--:--';
   const clamped = Math.max(0, seconds);
+  if (showDecimals) {
+    const totalCs = Math.round(clamped * 100);
+    const whole = Math.floor(totalCs / 100);
+    const frac = totalCs % 100;
+    const mins = Math.floor(whole / 60);
+    const secs = whole % 60;
+    const base = `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+    return frac > 0 ? `${base}.${String(frac).padStart(2, '0')}` : base;
+  }
   const whole = Math.floor(clamped);
   const mins = Math.floor(whole / 60);
   const secs = whole % 60;
-  const base = `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
-  if (showDecimals) {
-    const frac = Math.round((clamped - whole) * 100);
-    if (frac > 0) {
-      return `${base}.${String(frac).padStart(2, '0')}`;
-    }
-  }
-  return base;
+  return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
 }
 
 /**
- * Parses "MM:SS", "MM:SS.cc", or plain seconds ("195.4") into a rounded 3-decimal number.
+ * Parses "MM:SS", "MM:SS.cc", "MM:SS,cc", or plain seconds ("195.4" / "195,4")
+ * into a non-negative 3-decimal number matching backend @Digits(integer=7, fraction=3).
  */
 export function parseTimeInputToSeconds(raw: string): number | null {
-  const trimmed = raw.trim();
-  if (!trimmed) return null;
-  if (trimmed.includes(':')) {
-    const parts = trimmed.split(':');
-    if (parts.length !== 2) return null;
-    const mins = Number(parts[0]);
-    const secs = Number(parts[1]);
-    if (!Number.isFinite(mins) || !Number.isFinite(secs) || mins < 0 || secs < 0 || secs >= 60) {
+  const normalized = raw.trim().replace(',', '.');
+  if (!normalized) return null;
+  if (normalized.includes(':')) {
+    const match = /^(\d+):(\d+(?:\.\d+)?)$/.exec(normalized);
+    if (!match) return null;
+    const mins = Number(match[1]);
+    const secs = Number(match[2]);
+    if (!Number.isFinite(mins) || !Number.isFinite(secs) || secs >= 60) {
       return null;
     }
-    return Math.round((mins * 60 + secs) * 1000) / 1000;
+    const total = Math.round((mins * 60 + secs) * 1000) / 1000;
+    return total <= 9_999_999.999 ? total : null;
   }
-  const n = Number(trimmed);
+  if (!/^\d+(?:\.\d+)?$/.test(normalized)) return null;
+  const n = Number(normalized);
   if (!Number.isFinite(n) || n < 0) return null;
-  return Math.round(n * 1000) / 1000;
+  const rounded = Math.round(n * 1000) / 1000;
+  return rounded <= 9_999_999.999 ? rounded : null;
+}
+
+/**
+ * Strictly parses a non-negative decimal input (supporting dot or comma separator),
+ * rejecting empty strings (unlike Number("") === 0) and rounding to backend @Digits bounds.
+ */
+export function parseNonNegativeDecimal(
+  raw: string,
+  maxDecimals = 3,
+  maxIntegerDigits = 9
+): number | null {
+  const normalized = raw.trim().replace(',', '.');
+  if (!normalized || !/^\d+(?:\.\d+)?$/.test(normalized)) return null;
+  const n = Number(normalized);
+  if (!Number.isFinite(n) || n < 0) return null;
+  const factor = Math.pow(10, maxDecimals);
+  const rounded = Math.round(n * factor) / factor;
+  if (Math.floor(rounded) >= Math.pow(10, maxIntegerDigits)) return null;
+  return rounded;
 }
 
 export function elapsedMsToSeconds(ms: number): number {

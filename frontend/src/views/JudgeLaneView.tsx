@@ -10,6 +10,7 @@ import {
   elapsedMsToSeconds,
   formatClockMs,
   formatSeconds,
+  parseNonNegativeDecimal,
   projectHeatTimer,
   type LocalFallbackTimer,
 } from '../lib/timerEngine';
@@ -272,15 +273,15 @@ export function JudgeLaneView({
   }
 
   function handleWeightBump(delta: number) {
-    const current = Number(weightInput) || 0;
+    const current = parseNonNegativeDecimal(weightInput, 2, 8) ?? 0;
     const next = Math.max(0, Math.round((current + delta) * 100) / 100);
     setWeightInput(String(next));
   }
 
   function handleGoodLift() {
     if (!judgingUnlocked) return;
-    const w = Number(weightInput);
-    if (!Number.isFinite(w) || w < 0) return;
+    const w = parseNonNegativeDecimal(weightInput, 2, 8);
+    if (w == null) return;
     dispatchAction({ type: 'GOOD_LIFT', weight: w });
     triggerHaptic('milestone', prefs.hapticsEnabled);
     flash('rep');

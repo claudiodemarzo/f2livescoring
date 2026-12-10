@@ -1,8 +1,10 @@
 import { describe, expect, it } from 'vitest';
+import { formatApiErrorMessage } from './api';
 import {
   computeClockOffsetMs,
   formatClockMs,
   formatSeconds,
+  parseNonNegativeDecimal,
   parseTimeInputToSeconds,
   projectHeatTimer,
 } from './timerEngine';
@@ -94,5 +96,48 @@ describe('timerEngine', () => {
     expect(parseTimeInputToSeconds('03:75')).toBeNull();
     expect(parseTimeInputToSeconds('')).toBeNull();
     expect(formatSeconds(252.5, true)).toBe('04:12.50');
+  });
+
+  it('handles centisecond rollover, non-finite values, decimal commas, and strict numeric validation (AUD-8, AUD-9)', () => {
+    // AUD-8: centisecond rounding rollover must carry into whole seconds/minutes
+    expect(formatSeconds(59.996, true)).toBe('01:00');
+    expect(formatSeconds(0.999, true)).toBe('00:01');
+    expect(formatSeconds(119.995, true)).toBe('02:00');
+    expect(formatSeconds(Infinity, true)).toBe('--:--');
+    expect(formatSeconds(-Infinity, false)).toBe('--:--');
+    expect(formatClockMs(NaN)).toBe('00:00');
+
+    // AUD-9: decimal comma support & malformed time rejections
+    expect(parseTimeInputToSeconds('02:45,50')).toBe(165.5);
+    expect(parseTimeInputToSeconds('185,25')).toBe(185.25);
+    expect(parseTimeInputToSeconds('04:')).toBeNull();
+    expect(parseTimeInputToSeconds('1.5:30')).toBeNull();
+    expect(parseTimeInputToSeconds('99:99')).toBeNull();
+    expect(parseTimeInputToSeconds('-01:10')).toBeNull();
+
+    // AUD-9 / E2E-8 / E2E-10: blank numeric rejected, decimal comma normalized, rounded to @Digits
+    expect(parseNonNegativeDecimal('')).toBeNull();
+    expect(parseNonNegativeDecimal('   ')).toBeNull();
+    expect(parseNonNegativeDecimal('-5')).toBeNull();
+    expect(parseNonNegativeDecimal('102,255', 2, 8)).toBe(102.26);
+    expect(parseNonNegativeDecimal('102.2555', 3, 9)).toBe(102.256);
+    expect(parseNonNegativeDecimal('0', 2, 8)).toBe(0);
+    expect(parseNonNegativeDecimal('100000000', 2, 8)).toBeNull();
+
+    // AUD-9.4: ApiError fieldErrors appended to message
+    expect(
+      formatApiErrorMessage(
+        {
+          timestamp: '2026-12-09T10:00:00Z',
+          status: 400,
+          error: 'Bad Request',
+          message: 'Validation failed',
+          path: '/api/v1/scores',
+          fieldErrors: { currentWeight: 'numeric value out of bounds' },
+        },
+        400,
+        'Bad Request'
+      )
+    ).toBe('Validation failed (currentWeight: numeric value out of bounds)');
   });
 });
