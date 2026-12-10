@@ -188,10 +188,12 @@ export function JudgeLaneView({
     capSeconds,
   ]);
 
+  const isPreStartHeat = heat.timer.status === 'SCHEDULED' || heat.timer.status === 'WARMUP';
+  const isCompletedHeat = heat.timer.status === 'COMPLETED';
   const serverAllowsJudging = ['COUNTDOWN', 'RUNNING', 'PAUSED', 'FINISHED'].includes(
     heat.timer.status
   );
-  const localAllowsJudging = Boolean(localFallbackTimer);
+  const localAllowsJudging = Boolean(localFallbackTimer) && isPreStartHeat;
   const judgingUnlocked = serverAllowsJudging || localAllowsJudging;
   const finishBlockedByCountdown = projected.isCountdown && !localAllowsJudging;
 
@@ -471,8 +473,8 @@ export function JudgeLaneView({
         </div>
       </section>
 
-      {/* Pre-Start / Offline Local Fallback Timer Strip */}
-      {!serverAllowsJudging && (
+      {/* Pre-Start / Offline Local Fallback Timer Strip (SCHEDULED / WARMUP only — AUD-15) */}
+      {isPreStartHeat && (
         <section
           class={`flex flex-wrap items-center justify-between gap-2 rounded-lg border px-3.5 py-2.5 text-xs ${
             !isOnline || localFallbackTimer
@@ -519,6 +521,16 @@ export function JudgeLaneView({
                   <span>{t(locale, 'stopLocalTimer')}</span>
                 </button>
               ) : null)}
+          </div>
+        </section>
+      )}
+
+      {/* Read-Only Banner for COMPLETED Heats */}
+      {isCompletedHeat && (
+        <section class="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-3.5 py-2.5 text-xs text-[var(--ink-secondary)]">
+          <div class="flex items-center gap-2 font-medium">
+            <IconCheck size={15} class="shrink-0 text-[var(--signal-live)]" />
+            <span>{t(locale, 'heatCompletedBanner')}</span>
           </div>
         </section>
       )}
