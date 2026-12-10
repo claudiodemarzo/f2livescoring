@@ -422,6 +422,67 @@ export function App() {
     }
   }, []);
 
+  const purgeResetHeatsState = useCallback(async (candidates: HeatResponse[]) => {
+    const scheduled = candidates.filter((h) => h.timer.status === 'SCHEDULED');
+    if (scheduled.length === 0) return;
+
+    const persistedFallbacks = await loadLocalFallbackTimers();
+    const toReset = scheduled.filter(
+      (h) => !localFallbackTimersRef.current[h.id] && !persistedFallbacks[h.id]
+    );
+    if (toReset.length === 0) return;
+
+    setLocalCursors((prev) => {
+      let changed = false;
+      const next = { ...prev };
+      for (const h of toReset) {
+        for (const l of h.lanes) {
+          const key = `${h.id}:${l.laneNumber}`;
+          if (next[key]) {
+            next[key] = laneToCursor(l);
+            changed = true;
+          }
+        }
+      }
+      if (changed) localCursorsRef.current = next;
+      return changed ? next : prev;
+    });
+
+    setLocalBlockCursors((prev) => {
+      let changed = false;
+      const next = { ...prev };
+      for (const h of toReset) {
+        for (const l of h.lanes) {
+          const key = `${h.id}:${l.laneNumber}`;
+          if (next[key]) {
+            delete next[key];
+            changed = true;
+          }
+        }
+      }
+      return changed ? next : prev;
+    });
+
+    const outboxKeysToDrop: string[] = [];
+    for (const h of toReset) {
+      for (const l of h.lanes) {
+        const key = `${h.id}:${l.laneNumber}`;
+        kvDelete(`laneDraft:${key}`).catch(() => {});
+        kvDelete(`laneBlocks:${key}`).catch(() => {});
+        outboxKeysToDrop.push(`live:${key}`);
+      }
+    }
+
+    const existingOutbox = await listOutbox();
+    const matched = outboxKeysToDrop.filter((k) => existingOutbox.some((i) => i.key === k));
+    if (matched.length > 0) {
+      await Promise.all(matched.map((k) => removeOutboxItem(k)));
+      const refreshed = await listOutbox();
+      outboxRef.current = refreshed;
+      setOutbox(refreshed);
+    }
+  }, []);
+
   const mergeHeatFromServer = useCallback(
     (incoming: HeatResponse) => {
       const nextOffset = computeClockOffsetMs(incoming.timer.serverTime, Date.now());
@@ -464,25 +525,13 @@ export function App() {
       });
 
       if (isReset) {
-        setLocalBlockCursors((prev) => {
-          let changed = false;
-          const next = { ...prev };
-          for (const l of incoming.lanes) {
-            const key = `${incoming.id}:${l.laneNumber}`;
-            if (next[key]) {
-              delete next[key];
-              changed = true;
-            }
-            kvDelete(`laneBlocks:${key}`).catch(() => {});
-          }
-          return changed ? next : prev;
-        });
+        purgeResetHeatsState([incoming]).catch(() => {});
       }
 
       // Preserve/enqueue local fallback progress and clear fallback timer once server starts heat
       promoteFallbackProgressForHeat(incoming);
     },
-    [promoteFallbackProgressForHeat]
+    [promoteFallbackProgressForHeat, purgeResetHeatsState]
   );
 
   // Full offline prefetch of event data
@@ -519,8 +568,11 @@ export function App() {
         patch.heats = heatsRes.value;
         setHeats(heatsRes.value);
         if (heatsRes.value[0]?.timer?.serverTime) {
-          setClockOffsetMs(computeClockOffsetMs(heatsRes.value[0].timer.serverTime, Date.now()));
+          const nextOffset = computeClockOffsetMs(heatsRes.value[0].timer.serverTime, Date.now());
+          clockOffsetMsRef.current = nextOffset;
+          setClockOffsetMs(nextOffset);
         }
+        purgeResetHeatsState(heatsRes.value).catch(() => {});
         for (const h of heatsRes.value) {
           promoteFallbackProgressForHeat(h);
         }
@@ -564,7 +616,7 @@ export function App() {
     } finally {
       setRefreshing(false);
     }
-  }, [api, promoteFallbackProgressForHeat]);
+  }, [api, promoteFallbackProgressForHeat, purgeResetHeatsState]);
 
   // Drain offline outbox queue (serialized with ref mutex to prevent concurrent duplicate flushes)
   const runOutboxFlush = useCallback(async () => {
