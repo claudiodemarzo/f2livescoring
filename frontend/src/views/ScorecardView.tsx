@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'preact/hooks';
+import { useEffect, useMemo, useRef, useState } from 'preact/hooks';
 import { ApiError, type F2ApiClient } from '../lib/api';
 import { t, type Locale } from '../lib/i18n';
 import type { SessionConfig } from '../lib/session';
@@ -166,6 +166,8 @@ export function ScorecardView({
   const [activeBlockIdx, setActiveBlockIdx] = useState(0);
   const [existingByBlock, setExistingByBlock] = useState<Record<number, ScoreResponse>>({});
   const [drafts, setDrafts] = useState<Record<number, BlockDraft>>({});
+  const dirtyBlocksRef = useRef<Set<number>>(new Set());
+  const [tiebreakRevealed, setTiebreakRevealed] = useState<Record<number, boolean>>({});
   const [submittedReceipt, setSubmittedReceipt] = useState<
     Record<number, { status: 'synced' | 'queued'; display: string; confirmed: boolean }>
   >({});
@@ -200,13 +202,32 @@ export function ScorecardView({
 
   useEffect(() => {
     setDrafts((prev) => {
+      let changed = false;
       const next = { ...prev };
       for (const b of scoredBlocks) {
-        if (!next[b.id]) {
-          next[b.id] = initialDraftForBlock(b, cursorForBlock(b.id), existingByBlock[b.id]);
+        const existing = existingByBlock[b.id];
+        const shouldInit = !next[b.id];
+        const shouldHydrateServer = Boolean(existing) && !dirtyBlocksRef.current.has(b.id);
+        if (shouldInit || shouldHydrateServer) {
+          next[b.id] = initialDraftForBlock(b, cursorForBlock(b.id), existing);
+          changed = true;
         }
       }
-      return next;
+      return changed ? next : prev;
+    });
+    setTiebreakRevealed((prev) => {
+      let changed = false;
+      const next = { ...prev };
+      for (const b of scoredBlocks) {
+        if (next[b.id]) continue;
+        const cur = cursorForBlock(b.id);
+        const existing = existingByBlock[b.id];
+        if (existing?.tiebreakSeconds != null || cur?.lastTiebreakSeconds != null) {
+          next[b.id] = true;
+          changed = true;
+        }
+      }
+      return changed ? next : prev;
     });
   }, [scoredBlocks, existingByBlock, blockCursors]);
 
@@ -218,19 +239,35 @@ export function ScorecardView({
     );
   }
 
+  const existingScore = existingByBlock[activeBlock.id];
+  const isScoreLockedForRole = Boolean(
+    existingScore &&
+      (existingScore.status === 'LOCKED' || existingScore.status === 'UNDER_APPEAL') &&
+      !session.canAdmin
+  );
+
   const draft =
     drafts[activeBlock.id] ??
-    initialDraftForBlock(activeBlock, cursorForBlock(activeBlock.id), existingByBlock[activeBlock.id]);
+    initialDraftForBlock(activeBlock, cursorForBlock(activeBlock.id), existingScore);
   const scoreType = resolveBlockScoreType(activeBlock);
   const unitLabel = unitToShortLabel(activeBlock.movements[0]?.unit, scoreType);
   const blockLabel = activeBlock.scoreLabel || activeBlock.name || `Block ${activeBlock.orderIndex + 1}`;
   const summaryPreview = computeSummaryDisplay(activeBlock, draft);
 
   function updateDraft(patch: Partial<BlockDraft>) {
-    setDrafts((prev) => ({
-      ...prev,
-      [activeBlock.id]: { ...draft, ...patch },
-    }));
+    if (isScoreLockedForRole) return;
+    const blockId = activeBlock.id;
+    const blockRef = activeBlock;
+    dirtyBlocksRef.current.add(blockId);
+    setDrafts((prev) => {
+      const base =
+        prev[blockId] ??
+        initialDraftForBlock(blockRef, cursorForBlock(blockId), existingByBlock[blockId]);
+      return {
+        ...prev,
+        [blockId]: { ...base, ...patch },
+      };
+    });
   }
 
   function buildPayload(pinOverride: string | null): SubmitScoreRequest | string {
@@ -289,6 +326,7 @@ export function ScorecardView({
   }
 
   async function submitWithPin(pin: string | null) {
+    if (isScoreLockedForRole) return;
     setErrorMsg(null);
     setPinError(null);
     const built = buildPayload(pin);
@@ -302,6 +340,7 @@ export function ScorecardView({
     try {
       const saved = await api.submitScore(built);
       await removeOutboxItem(`score:${built.participantId}:${built.workoutBlockId}`);
+      dirtyBlocksRef.current.delete(activeBlock.id);
       setExistingByBlock((prev) => ({ ...prev, [activeBlock.id]: saved }));
       const { athletePin: _pin, ...safePayload } = built;
       await recordLocalReceipt({
@@ -360,7 +399,6 @@ export function ScorecardView({
   }
 
   const receipt = submittedReceipt[activeBlock.id];
-  const existingScore = existingByBlock[activeBlock.id];
 
   return (
     <main class="pb-safe mx-auto w-full max-w-2xl flex-1 space-y-4 px-3 py-4 sm:px-4">
@@ -486,6 +524,20 @@ export function ScorecardView({
         </div>
 
         {/* Outcome selector */}
+        {isScoreLockedForRole && existingScore && (
+          <div
+            role="status"
+            class="flex items-center gap-2 rounded-md border border-[var(--signal-info)] bg-[var(--signal-info-soft)] px-3 py-2 text-xs font-medium text-[var(--signal-info)]"
+          >
+            <IconLock size={14} class="shrink-0" />
+            <span>
+              {existingScore.status === 'UNDER_APPEAL'
+                ? t(locale, 'scoreUnderAppealReadOnly')
+                : t(locale, 'scoreLockedReadOnly')}
+            </span>
+          </div>
+        )}
+
         <div>
           <label class="block text-xs font-semibold uppercase text-[var(--ink-muted)]">
             {t(locale, 'outcome')}
@@ -495,8 +547,9 @@ export function ScorecardView({
               <button
                 key={oc}
                 type="button"
+                disabled={isScoreLockedForRole}
                 onClick={() => updateDraft({ outcome: oc })}
-                class={`btn-tactile font-tabular h-9 rounded-md border text-xs font-bold ${
+                class={`btn-tactile font-tabular h-9 rounded-md border text-xs font-bold disabled:opacity-50 ${
                   draft.outcome === oc
                     ? 'border-[var(--ink-primary)] bg-[var(--ink-primary)] text-[var(--bg-canvas)]'
                     : 'border-[var(--border-hairline)] bg-[var(--bg-recessed)] text-[var(--ink-secondary)]'
@@ -519,10 +572,11 @@ export function ScorecardView({
                 <input
                   type="text"
                   inputMode="decimal"
+                  disabled={isScoreLockedForRole}
                   value={draft.timeText}
                   onInput={(e) => updateDraft({ timeText: (e.target as HTMLInputElement).value })}
                   placeholder="04:32.50"
-                  class="font-tabular mt-1 h-11 w-full rounded-md border border-[var(--border-strong)] bg-[var(--bg-recessed)] px-3 text-base font-bold"
+                  class="font-tabular mt-1 h-11 w-full rounded-md border border-[var(--border-strong)] bg-[var(--bg-recessed)] px-3 text-base font-bold disabled:opacity-60"
                 />
               </div>
             )}
@@ -536,9 +590,10 @@ export function ScorecardView({
                   type="number"
                   min={0}
                   inputMode="numeric"
+                  disabled={isScoreLockedForRole}
                   value={draft.repsText}
                   onInput={(e) => updateDraft({ repsText: (e.target as HTMLInputElement).value })}
-                  class="font-tabular mt-1 h-11 w-full rounded-md border border-[var(--border-strong)] bg-[var(--bg-recessed)] px-3 text-base font-bold"
+                  class="font-tabular mt-1 h-11 w-full rounded-md border border-[var(--border-strong)] bg-[var(--bg-recessed)] px-3 text-base font-bold disabled:opacity-60"
                 />
               </div>
             )}
@@ -553,16 +608,19 @@ export function ScorecardView({
                   step="any"
                   min={0}
                   inputMode="decimal"
+                  disabled={isScoreLockedForRole}
                   value={draft.numericText}
                   onInput={(e) =>
                     updateDraft({ numericText: (e.target as HTMLInputElement).value })
                   }
-                  class="font-tabular mt-1 h-11 w-full rounded-md border border-[var(--border-strong)] bg-[var(--bg-recessed)] px-3 text-base font-bold"
+                  class="font-tabular mt-1 h-11 w-full rounded-md border border-[var(--border-strong)] bg-[var(--bg-recessed)] px-3 text-base font-bold disabled:opacity-60"
                 />
               </div>
             )}
 
-            {(activeBlock.tiebreakEnabled || draft.tiebreakText) && (
+            {(activeBlock.tiebreakEnabled ||
+              Boolean(draft.tiebreakText) ||
+              Boolean(tiebreakRevealed[activeBlock.id])) && (
               <div>
                 <label class="block text-xs font-semibold uppercase text-[var(--ink-secondary)]">
                   {activeBlock.tiebreakLabel || t(locale, 'tiebreakTime')}
@@ -570,12 +628,13 @@ export function ScorecardView({
                 <input
                   type="text"
                   inputMode="decimal"
+                  disabled={isScoreLockedForRole}
                   value={draft.tiebreakText}
                   onInput={(e) =>
                     updateDraft({ tiebreakText: (e.target as HTMLInputElement).value })
                   }
                   placeholder="02:45.00"
-                  class="font-tabular mt-1 h-11 w-full rounded-md border border-[var(--border-hairline)] bg-[var(--bg-recessed)] px-3 text-base font-semibold"
+                  class="font-tabular mt-1 h-11 w-full rounded-md border border-[var(--border-hairline)] bg-[var(--bg-recessed)] px-3 text-base font-semibold disabled:opacity-60"
                 />
               </div>
             )}
@@ -595,11 +654,12 @@ export function ScorecardView({
                   type="number"
                   min={0}
                   inputMode="numeric"
+                  disabled={isScoreLockedForRole}
                   value={draft.penaltyRepsText}
                   onInput={(e) =>
                     updateDraft({ penaltyRepsText: (e.target as HTMLInputElement).value })
                   }
-                  class="font-tabular mt-1 h-10 w-full rounded-md border border-[var(--border-hairline)] bg-[var(--bg-recessed)] px-2.5 text-sm font-semibold"
+                  class="font-tabular mt-1 h-10 w-full rounded-md border border-[var(--border-hairline)] bg-[var(--bg-recessed)] px-2.5 text-sm font-semibold disabled:opacity-60"
                 />
               </div>
               <div>
@@ -611,11 +671,12 @@ export function ScorecardView({
                   min={0}
                   step="any"
                   inputMode="decimal"
+                  disabled={isScoreLockedForRole}
                   value={draft.penaltySecondsText}
                   onInput={(e) =>
                     updateDraft({ penaltySecondsText: (e.target as HTMLInputElement).value })
                   }
-                  class="font-tabular mt-1 h-10 w-full rounded-md border border-[var(--border-hairline)] bg-[var(--bg-recessed)] px-2.5 text-sm font-semibold"
+                  class="font-tabular mt-1 h-10 w-full rounded-md border border-[var(--border-hairline)] bg-[var(--bg-recessed)] px-2.5 text-sm font-semibold disabled:opacity-60"
                 />
               </div>
               {showNoRepField && (
@@ -627,9 +688,10 @@ export function ScorecardView({
                     type="number"
                     min={0}
                     inputMode="numeric"
+                    disabled={isScoreLockedForRole}
                     value={draft.noRepText}
                     onInput={(e) => updateDraft({ noRepText: (e.target as HTMLInputElement).value })}
-                    class="font-tabular mt-1 h-10 w-full rounded-md border border-[var(--border-hairline)] bg-[var(--bg-recessed)] px-2.5 text-sm font-semibold"
+                    class="font-tabular mt-1 h-10 w-full rounded-md border border-[var(--border-hairline)] bg-[var(--bg-recessed)] px-2.5 text-sm font-semibold disabled:opacity-60"
                   />
                 </div>
               )}
@@ -644,10 +706,11 @@ export function ScorecardView({
           </label>
           <textarea
             rows={2}
+            disabled={isScoreLockedForRole}
             value={draft.notes}
             onInput={(e) => updateDraft({ notes: (e.target as HTMLTextAreaElement).value })}
             placeholder={t(locale, 'notesPlaceholder')}
-            class="mt-1 w-full resize-y rounded-md border border-[var(--border-hairline)] bg-[var(--bg-recessed)] px-3 py-2 text-sm text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)]"
+            class="mt-1 w-full resize-y rounded-md border border-[var(--border-hairline)] bg-[var(--bg-recessed)] px-3 py-2 text-sm text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)] disabled:opacity-60"
           />
         </div>
 
@@ -664,8 +727,9 @@ export function ScorecardView({
         <div class="flex flex-col gap-2 pt-1 sm:flex-row">
           <button
             type="button"
-            disabled={submitting}
+            disabled={submitting || isScoreLockedForRole}
             onClick={() => {
+              if (isScoreLockedForRole) return;
               const check = buildPayload(null);
               if (typeof check === 'string') {
                 setErrorMsg(check);
@@ -676,7 +740,7 @@ export function ScorecardView({
               setAthletePin('');
               setPinModalOpen(true);
             }}
-            class="btn-tactile flex h-12 shrink-0 items-center justify-center gap-2 rounded-md bg-[var(--accent)] px-4 text-sm font-bold text-[var(--accent-ink)] disabled:opacity-60 sm:flex-1"
+            class="btn-tactile flex h-12 shrink-0 items-center justify-center gap-2 rounded-md bg-[var(--accent)] px-4 text-sm font-bold text-[var(--accent-ink)] disabled:opacity-50 sm:flex-1"
           >
             <IconShield size={17} />
             <span>{t(locale, 'handToAthlete')}</span>
@@ -684,9 +748,9 @@ export function ScorecardView({
 
           <button
             type="button"
-            disabled={submitting}
+            disabled={submitting || isScoreLockedForRole}
             onClick={() => submitWithPin(null)}
-            class="btn-tactile flex h-12 items-center justify-center rounded-md border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-4 text-sm font-semibold text-[var(--ink-primary)] disabled:opacity-60"
+            class="btn-tactile flex h-12 items-center justify-center rounded-md border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-4 text-sm font-semibold text-[var(--ink-primary)] disabled:opacity-50"
           >
             {eventConfig?.requireAthleteConfirmation === false
               ? t(locale, 'submitScore')
