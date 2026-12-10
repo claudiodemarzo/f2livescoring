@@ -403,6 +403,7 @@ export interface FlushResult {
   syncedCount: number;
   remainingCount: number;
   conflictCount: number;
+  authRequired: boolean;
   updatedHeats: HeatResponse[];
   submittedScores: ScoreResponse[];
   postedNotes: JudgeNoteResponse[];
@@ -437,6 +438,7 @@ async function flushOutboxInternal(
   const submittedScores: ScoreResponse[] = [];
   const postedNotes: JudgeNoteResponse[] = [];
   let syncedCount = 0;
+  let authRequired = false;
 
   // Sync live updates first, then official scores, then judge notes
   const orderWeight = (kind: OutboxKind) => (kind === 'LIVE_UPDATE' ? 0 : kind === 'SUBMIT_SCORE' ? 1 : 2);
@@ -476,6 +478,22 @@ async function flushOutboxInternal(
       syncedCount++;
     } catch (err) {
       if (err instanceof ApiError) {
+        if (err.status === 401) {
+          authRequired = true;
+          await withOutboxKeyLock(item.key, async () => {
+            const current = (await outboxGetAll<OutboxItem>()).find((i) => i.key === item.key);
+            if (!current || current.revision !== expectedRev) return;
+            await outboxPut({
+              ...current,
+              status: 'pending',
+              lastError: err.message,
+              lastHttpStatus: 401,
+              updatedAt: new Date().toISOString(),
+            });
+          });
+          // Auth paused: stop cycle without marking items as permanent conflicts (AUD-12)
+          break;
+        }
         if (err.isNetworkError || err.status >= 500 || err.status === 429) {
           await withOutboxKeyLock(item.key, async () => {
             const current = (await outboxGetAll<OutboxItem>()).find((i) => i.key === item.key);
@@ -515,6 +533,7 @@ async function flushOutboxInternal(
     syncedCount,
     remainingCount: remaining.length,
     conflictCount: remaining.filter((i) => i.status === 'conflict').length,
+    authRequired,
     updatedHeats,
     submittedScores,
     postedNotes,

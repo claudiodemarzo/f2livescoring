@@ -159,6 +159,9 @@ export function App() {
   const [receipts, setReceipts] = useState<LocalReceiptRecord[]>([]);
   const [refreshing, setRefreshing] = useState(false);
   const [syncingOutbox, setSyncingOutbox] = useState(false);
+  const [authRequired, setAuthRequired] = useState(false);
+  const authRequiredRef = useRef(authRequired);
+  authRequiredRef.current = authRequired;
 
   // Drawers & dialogs
   const [notesOpen, setNotesOpen] = useState(false);
@@ -444,13 +447,23 @@ export function App() {
         setJudgeNotes(notesRes.value);
       }
 
+      const results = [cfgRes, arenasRes, workoutsRes, heatsRes, judgesRes, notesRes];
+      const any401 = results.some(
+        (r) => r.status === 'rejected' && r.reason instanceof ApiError && r.reason.status === 401
+      );
+      if (any401) {
+        setAuthRequired(true);
+      } else if (notesRes.status === 'fulfilled') {
+        setAuthRequired(false);
+      }
+
       const syncedAt = new Date().toISOString();
       const merged = await mergeAndSaveCachedBundle(patch, syncedAt);
       if (merged?.lastSyncedAt) {
         setLastSyncedAt(merged.lastSyncedAt);
         setServerReachable(true);
       } else {
-        const allNetworkErrors = [cfgRes, arenasRes, workoutsRes, heatsRes, judgesRes, notesRes].every(
+        const allNetworkErrors = results.every(
           (r) => r.status === 'rejected' && (!(r.reason instanceof ApiError) || r.reason.isNetworkError)
         );
         if (allNetworkErrors) {
@@ -483,6 +496,11 @@ export function App() {
         }
         setSyncingOutbox(true);
         const res = await flushOutbox(api);
+        if (res.authRequired) {
+          setAuthRequired(true);
+        } else if (res.syncedCount > 0) {
+          setAuthRequired(false);
+        }
         for (const h of res.updatedHeats) {
           mergeHeatFromServer(h);
         }
@@ -498,7 +516,7 @@ export function App() {
         ]);
         setOutbox(updatedQueue);
         setReceipts(updatedReceipts);
-        if (res.syncedCount === 0) break;
+        if (res.authRequired || res.syncedCount === 0) break;
       } while (pendingFlushRef.current);
     } finally {
       syncingOutboxRef.current = false;
@@ -515,6 +533,51 @@ export function App() {
     if (!session) {
       stompRef.current?.disconnect();
       stompRef.current = null;
+      setAuthRequired(false);
+      return;
+    }
+
+    // Offline-cached session has no API key: avoid STOMP auth-error loops and prompt for key when online (AUD-12)
+    if (session.offlineOnly) {
+      stompRef.current?.disconnect();
+      stompRef.current = null;
+      if (api) {
+        let cancelled = false;
+        api
+          .getAuthMe()
+          .then((me) => {
+            if (cancelled) return;
+            setServerReachable(true);
+            if (!me.securityEnabled && me.canJudge) {
+              const upgraded: SessionConfig = {
+                ...session,
+                offlineOnly: false,
+                securityEnabled: false,
+                role: me.role,
+                canJudge: me.canJudge,
+                canHeadJudge: me.canHeadJudge,
+                canAdmin: me.canAdmin,
+              };
+              saveSession(upgraded);
+              setSession(upgraded);
+              setAuthRequired(false);
+            } else {
+              setAuthRequired(true);
+            }
+          })
+          .catch((err) => {
+            if (cancelled) return;
+            if (err instanceof ApiError && !err.isNetworkError) {
+              setServerReachable(true);
+              setAuthRequired(true);
+            } else {
+              setServerReachable(false);
+            }
+          });
+        return () => {
+          cancelled = true;
+        };
+      }
       return;
     }
 
@@ -523,6 +586,7 @@ export function App() {
         setWsState(st);
         if (st === 'connected') {
           setServerReachable(true);
+          setAuthRequired(false);
           runOutboxFlushRef.current();
         }
       },
@@ -532,6 +596,9 @@ export function App() {
       onJudgeNote: (note) => {
         setJudgeNotes((prev) => (prev.some((n) => n.id === note.id) ? prev : [note, ...prev]));
         setUnreadNotes((u) => (notesOpen ? 0 : u + 1));
+      },
+      onAuthError: () => {
+        setAuthRequired(true);
       },
     });
     stompRef.current = mgr;
@@ -543,11 +610,16 @@ export function App() {
       mgr.disconnect();
       stompRef.current = null;
     };
-  }, [session?.serverUrl, session?.apiKey, session?.judgeCode]);
+  }, [session?.serverUrl, session?.apiKey, session?.judgeCode, session?.offlineOnly]);
 
   // Reconnect & flush when browser regains network
   useEffect(() => {
     if (!session || !isBrowserOnline) return;
+    if (session.offlineOnly) {
+      setAuthRequired(true);
+      return;
+    }
+    if (authRequiredRef.current) return;
     if (stompRef.current && !stompRef.current.isActive) {
       stompRef.current.connect(session.serverUrl, session.apiKey, session.judgeCode);
     }
@@ -556,14 +628,14 @@ export function App() {
 
   // Periodic background outbox retry every 12s while pending items exist
   useEffect(() => {
-    if (!session || !effectiveOnline) return;
+    if (!session || !effectiveOnline || session.offlineOnly || authRequired) return;
     const id = window.setInterval(() => {
       if (outboxRef.current.some((i) => i.status === 'pending')) {
         runOutboxFlush();
       }
     }, 12_000);
     return () => window.clearInterval(id);
-  }, [effectiveOnline, runOutboxFlush, session]);
+  }, [authRequired, effectiveOnline, runOutboxFlush, session]);
 
   // Watch active heat topic over STOMP
   const activeHeatId =
@@ -857,6 +929,24 @@ export function App() {
         onOpenSettings={() => setSettingsOpen(true)}
       />
 
+      {authRequired && session && route.name !== 'login' && (
+        <div
+          role="alert"
+          class="border-b border-[var(--signal-warn)] bg-[var(--signal-warn-soft)] px-3 py-2 text-xs text-[var(--signal-warn)]"
+        >
+          <div class="mx-auto flex max-w-6xl flex-wrap items-center justify-between gap-2">
+            <span class="font-medium">{t(locale, 'authRequiredBanner')}</span>
+            <button
+              type="button"
+              onClick={() => navigate({ name: 'login' })}
+              class="btn-tactile h-8 rounded-md bg-[var(--accent)] px-3 text-xs font-bold text-[var(--accent-ink)]"
+            >
+              {t(locale, 'reauthenticateBtn')}
+            </button>
+          </div>
+        </div>
+      )}
+
       {route.name === 'login' || !session ? (
         <LoginView
           locale={locale}
@@ -866,6 +956,7 @@ export function App() {
             saveSession(newSession);
             setSession(newSession);
             setServerReachable(true);
+            setAuthRequired(false);
             if (loadedJudges.length > 0) setJudges(loadedJudges);
             navigate({ name: 'heats' }, true);
           }}
@@ -880,6 +971,7 @@ export function App() {
               canJudge: true,
               canHeadJudge: false,
               canAdmin: false,
+              offlineOnly: true,
             };
             saveSession(offlineSession);
             setSession(offlineSession);

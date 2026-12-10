@@ -342,4 +342,47 @@ describe('syncEngine', () => {
     expect(merged.lanes[0].currentReps).toBe(12);
     expect(merged.lanes[1].judgeCode).toBe('J02');
   });
+
+  it('pauses outbox on HTTP 401 without poison-pilling items into conflicts (AUD-12)', async () => {
+    await enqueueScoreSubmission({
+      heatId: 1,
+      laneNumber: 1,
+      participantName: 'Athlete 1',
+      workoutName: 'E1',
+      scoreLabel: '1A',
+      summaryText: '04:00',
+      payload: { participantId: 1, workoutBlockId: 10, outcome: 'COMPLETED', timeSeconds: 240 },
+    });
+    await enqueueScoreSubmission({
+      heatId: 1,
+      laneNumber: 2,
+      participantName: 'Athlete 2',
+      workoutName: 'E1',
+      scoreLabel: '1A',
+      summaryText: '04:10',
+      payload: { participantId: 2, workoutBlockId: 10, outcome: 'COMPLETED', timeSeconds: 250 },
+    });
+
+    const mockApi = {
+      updateLaneLive: vi.fn(),
+      submitScore: vi.fn().mockRejectedValue(new ApiError('Unauthorized', 401, false)),
+      postJudgeNote: vi.fn(),
+    };
+
+    const paused = await flushOutbox(mockApi);
+    expect(paused.authRequired).toBe(true);
+    expect(paused.conflictCount).toBe(0);
+    expect(paused.remainingCount).toBe(2);
+    expect(mockApi.submitScore).toHaveBeenCalledTimes(1); // stopped immediately on first 401
+
+    const queued = await listOutbox();
+    expect(queued.every((i) => i.status === 'pending')).toBe(true);
+
+    // After re-auth with a valid key, all pending items auto-sync cleanly
+    mockApi.submitScore.mockResolvedValue({ id: 1, formattedDisplay: '04:00' });
+    const synced = await flushOutbox(mockApi);
+    expect(synced.authRequired).toBe(false);
+    expect(synced.syncedCount).toBe(2);
+    expect(synced.remainingCount).toBe(0);
+  });
 });
