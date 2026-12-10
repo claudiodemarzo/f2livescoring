@@ -20,6 +20,7 @@ import {
   loadLocalReceipts,
   markOutboxItemPending,
   mergeAndSaveCachedBundle,
+  mergeHeatPreservingJudgeCodes,
   removeOutboxItem,
   saveLocalFallbackTimers,
   updateQueuedScorePinAndRetry,
@@ -126,7 +127,9 @@ export function App() {
   const [arenas, setArenas] = useState<ArenaResponse[]>([]);
   const [workouts, setWorkouts] = useState<WorkoutResponse[]>([]);
   const [heats, setHeats] = useState<HeatResponse[]>([]);
-  const [, setJudges] = useState<JudgeResponse[]>([]);
+  const [judges, setJudges] = useState<JudgeResponse[]>([]);
+  const judgesRef = useRef<JudgeResponse[]>(judges);
+  judgesRef.current = judges;
   const [judgeNotes, setJudgeNotes] = useState<JudgeNoteResponse[]>([]);
   const [lastSyncedAt, setLastSyncedAt] = useState<string | null>(null);
 
@@ -338,9 +341,9 @@ export function App() {
     (incoming: HeatResponse) => {
       setClockOffsetMs(computeClockOffsetMs(incoming.timer.serverTime, Date.now()));
       setHeats((prev) => {
-        const exists = prev.some((h) => h.id === incoming.id);
-        const next = exists ? prev.map((h) => (h.id === incoming.id ? incoming : h)) : [...prev, incoming];
-        return next;
+        const prevHeat = prev.find((h) => h.id === incoming.id);
+        const merged = mergeHeatPreservingJudgeCodes(prevHeat, incoming, judgesRef.current);
+        return prevHeat ? prev.map((h) => (h.id === incoming.id ? merged : h)) : [...prev, merged];
       });
 
       const hadFallback = Boolean(localFallbackTimersRef.current[incoming.id]);

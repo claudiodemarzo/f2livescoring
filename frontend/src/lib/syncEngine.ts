@@ -206,6 +206,33 @@ export function hasUnsyncedLocalFallbackProgress(
   );
 }
 
+/**
+ * Preserves authenticated lane.judgeCode values across public STOMP /topic/heats/{id} broadcasts
+ * where HeatService.redactJudgeCodes() nulls out judgeCode (AUD-6).
+ */
+export function mergeHeatPreservingJudgeCodes(
+  prevHeat: HeatResponse | undefined,
+  incoming: HeatResponse,
+  judges: JudgeResponse[]
+): HeatResponse {
+  let changed = false;
+  const lanes = incoming.lanes.map((lane) => {
+    if (lane.judgeCode != null || lane.judgeId == null) return lane;
+    const prevLane = prevHeat?.lanes.find((p) => p.laneNumber === lane.laneNumber);
+    if (prevLane && prevLane.judgeId === lane.judgeId && prevLane.judgeCode) {
+      changed = true;
+      return { ...lane, judgeCode: prevLane.judgeCode };
+    }
+    const judge = judges.find((j) => j.id === lane.judgeId);
+    if (judge?.code) {
+      changed = true;
+      return { ...lane, judgeCode: judge.code };
+    }
+    return lane;
+  });
+  return changed ? { ...incoming, lanes } : incoming;
+}
+
 export async function recordLocalReceipt(
   receipt: Omit<LocalReceiptRecord, 'id' | 'savedAt'>
 ): Promise<LocalReceiptRecord[]> {

@@ -12,6 +12,7 @@ import {
   loadCachedBundle,
   loadLocalFallbackTimers,
   mergeAndSaveCachedBundle,
+  mergeHeatPreservingJudgeCodes,
   saveCachedBundle,
   saveLocalFallbackTimers,
   updateQueuedScorePinAndRetry,
@@ -295,5 +296,50 @@ describe('syncEngine', () => {
         { ...serverFreshLane, currentReps: 25 }
       )
     ).toBe(false);
+  });
+
+  it('preserves lane judgeCode when STOMP broadcasts redact judgeCode to null (AUD-6)', () => {
+    const laneBase = {
+      id: 1,
+      laneNumber: 1,
+      participantId: 10,
+      participantName: 'Athlete A',
+      bibNumber: 1,
+      boxClub: null,
+      country: null,
+      judgeId: 7,
+      judgeName: 'Alex',
+      judgeCode: 'J01' as string | null,
+      liveStatus: 'ACTIVE' as const,
+      currentBlockIndex: 0,
+      currentRound: 1,
+      currentMovementIndex: 0,
+      currentReps: 5,
+      noRepCount: 0,
+      currentWeight: null,
+      lastTiebreakSeconds: null,
+      finishTimeSeconds: null,
+      liveRank: null,
+      lastUpdatedAt: null,
+    };
+    const prevHeat = {
+      id: 1,
+      lanes: [laneBase],
+    } as never;
+    const redactedIncoming = {
+      id: 1,
+      lanes: [
+        { ...laneBase, judgeCode: null, currentReps: 12 },
+        { ...laneBase, id: 2, laneNumber: 2, judgeId: 8, judgeName: 'Sam', judgeCode: null },
+      ],
+    } as never;
+    const judges = [
+      { id: 8, name: 'Sam', surname: 'Judge', fullName: 'Sam Judge', code: 'J02', headJudge: false, active: true },
+    ];
+
+    const merged = mergeHeatPreservingJudgeCodes(prevHeat, redactedIncoming, judges);
+    expect(merged.lanes[0].judgeCode).toBe('J01');
+    expect(merged.lanes[0].currentReps).toBe(12);
+    expect(merged.lanes[1].judgeCode).toBe('J02');
   });
 });
