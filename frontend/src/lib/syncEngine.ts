@@ -133,11 +133,14 @@ export async function loadCachedBundle(): Promise<CachedEventBundle> {
 }
 
 export async function saveCachedBundle(bundle: CachedEventBundle): Promise<void> {
-  await kvSet(CACHE_KEY_BUNDLE, bundle);
+  await withOutboxKeyLock(CACHE_KEY_BUNDLE, async () => {
+    await kvSet(CACHE_KEY_BUNDLE, bundle);
+  });
 }
 
 /**
  * Merges only fulfilled slices over the existing persisted IndexedDB bundle.
+ * Serialized on CACHE_KEY_BUNDLE so concurrent STOMP heat persistence never overwrites it (AUD3-2).
  * Returns null without modifying IndexedDB when patch is empty (e.g. total refresh failure).
  */
 export async function mergeAndSaveCachedBundle(
@@ -149,18 +152,46 @@ export async function mergeAndSaveCachedBundle(
   ).some((value) => value !== undefined);
   if (!hasUpdates) return null;
 
-  const existing = await loadCachedBundle();
-  const merged: CachedEventBundle = {
-    eventConfig: patch.eventConfig !== undefined ? patch.eventConfig : existing.eventConfig,
-    arenas: patch.arenas !== undefined ? patch.arenas : existing.arenas,
-    workouts: patch.workouts !== undefined ? patch.workouts : existing.workouts,
-    heats: patch.heats !== undefined ? patch.heats : existing.heats,
-    judges: patch.judges !== undefined ? patch.judges : existing.judges,
-    judgeNotes: patch.judgeNotes !== undefined ? patch.judgeNotes : existing.judgeNotes,
-    lastSyncedAt: syncedAt ?? new Date().toISOString(),
-  };
-  await saveCachedBundle(merged);
-  return merged;
+  return withOutboxKeyLock(CACHE_KEY_BUNDLE, async () => {
+    const existing = await loadCachedBundle();
+    const merged: CachedEventBundle = {
+      eventConfig: patch.eventConfig !== undefined ? patch.eventConfig : existing.eventConfig,
+      arenas: patch.arenas !== undefined ? patch.arenas : existing.arenas,
+      workouts: patch.workouts !== undefined ? patch.workouts : existing.workouts,
+      heats: patch.heats !== undefined ? patch.heats : existing.heats,
+      judges: patch.judges !== undefined ? patch.judges : existing.judges,
+      judgeNotes: patch.judgeNotes !== undefined ? patch.judgeNotes : existing.judgeNotes,
+      lastSyncedAt: syncedAt ?? new Date().toISOString(),
+    };
+    await kvSet(CACHE_KEY_BUNDLE, merged);
+    return merged;
+  });
+}
+
+/**
+ * Persists a single updated HeatResponse (e.g. from STOMP /topic/heats/{id} or api.getHeat)
+ * into the cached offline event bundle while preserving authenticated lane judgeCodes (AUD3-2).
+ */
+export async function persistHeatInCachedBundle(
+  heat: HeatResponse,
+  judges: JudgeResponse[] = []
+): Promise<void> {
+  await withOutboxKeyLock(CACHE_KEY_BUNDLE, async () => {
+    const existing = await loadCachedBundle();
+    const prevHeat = existing.heats.find((h) => h.id === heat.id);
+    const mergedHeat = mergeHeatPreservingJudgeCodes(
+      prevHeat,
+      heat,
+      judges.length > 0 ? judges : existing.judges
+    );
+    const nextHeats = prevHeat
+      ? existing.heats.map((h) => (h.id === heat.id ? mergedHeat : h))
+      : [...existing.heats, mergedHeat];
+    await kvSet(CACHE_KEY_BUNDLE, {
+      ...existing,
+      heats: nextHeats,
+    });
+  });
 }
 
 export async function loadLocalReceipts(): Promise<LocalReceiptRecord[]> {
@@ -204,6 +235,45 @@ export function hasUnsyncedLocalFallbackProgress(
     serverLane.lastTiebreakSeconds == null &&
     (serverLane.liveStatus === 'WAITING' || serverLane.liveStatus === 'ACTIVE')
   );
+}
+
+const TERMINAL_LANE_STATUSES = new Set<LaneLiveCursor['liveStatus']>([
+  'FINISHED',
+  'CAPPED',
+  'DNS',
+  'DNF',
+]);
+
+/**
+ * Returns true when a persisted local laneDraft holds further progress than a cached
+ * lane snapshot (e.g. online STOMP taps right before an offline reload where the debounced
+ * event-bundle persistence had not flushed yet) (AUD3-2).
+ */
+export function isDraftAheadOfCachedLane(
+  draft: LaneLiveCursor,
+  baseline: LaneLiveCursor
+): boolean {
+  if (draft.currentBlockIndex !== baseline.currentBlockIndex) {
+    return draft.currentBlockIndex > baseline.currentBlockIndex;
+  }
+  if (draft.currentReps > baseline.currentReps) return true;
+  if (draft.currentRound > baseline.currentRound) return true;
+  if (draft.noRepCount > baseline.noRepCount) return true;
+  if (
+    draft.currentWeight != null &&
+    (baseline.currentWeight == null || draft.currentWeight > baseline.currentWeight)
+  ) {
+    return true;
+  }
+  if (draft.finishTimeSeconds != null && baseline.finishTimeSeconds == null) return true;
+  if (draft.lastTiebreakSeconds != null && baseline.lastTiebreakSeconds == null) return true;
+  if (
+    TERMINAL_LANE_STATUSES.has(draft.liveStatus) &&
+    !TERMINAL_LANE_STATUSES.has(baseline.liveStatus)
+  ) {
+    return true;
+  }
+  return false;
 }
 
 /**

@@ -9,6 +9,7 @@ import {
   flushOutbox,
   hasUnsyncedLocalFallbackProgress,
   isCountdownBlockingFinish,
+  isDraftAheadOfCachedLane,
   listOutbox,
   loadCachedBundle,
   loadFallbackPromotionCandidates,
@@ -16,6 +17,7 @@ import {
   loadLocalReceipts,
   mergeAndSaveCachedBundle,
   mergeHeatPreservingJudgeCodes,
+  persistHeatInCachedBundle,
   saveCachedBundle,
   saveLocalFallbackTimers,
   updateQueuedScorePinAndRetry,
@@ -527,5 +529,151 @@ describe('syncEngine', () => {
     expect(receipts).toHaveLength(1);
     expect(receipts[0].summaryText).toBe('04:30');
     expect(receipts[0].synced).toBe(false);
+  });
+
+  it('persists STOMP heat updates into cached bundle preserving judgeCodes and detects ahead offline drafts (AUD3-2)', async () => {
+    await saveCachedBundle({
+      eventConfig: null,
+      arenas: [{ id: 1, name: 'Arena 1', laneCount: 4 } as never],
+      workouts: [],
+      heats: [
+        {
+          id: 1,
+          workoutId: 10,
+          eventNumber: 1,
+          workoutName: 'W1',
+          divisionId: 1,
+          divisionName: 'RX',
+          arenaId: 1,
+          arenaName: 'Arena 1',
+          heatNumber: 1,
+          name: 'Heat 1',
+          scheduledStartTime: null,
+          durationMinutes: 10,
+          timer: {
+            status: 'SCHEDULED',
+            countdownSeconds: 10,
+            timerStartedAt: null,
+            timerPausedAt: null,
+            accumulatedPausedMillis: 0,
+            timerStoppedAt: null,
+            elapsedMillis: 0,
+            serverTime: '2026-01-01T10:00:00Z',
+          },
+          lanes: [
+            {
+              id: 101,
+              laneNumber: 1,
+              participantId: 1,
+              participantName: 'Athlete A',
+              bibNumber: 1,
+              boxClub: null,
+              country: null,
+              judgeId: 7,
+              judgeName: 'Judge 7',
+              judgeCode: 'J-007',
+              liveStatus: 'WAITING',
+              currentBlockIndex: 0,
+              currentRound: 1,
+              currentMovementIndex: 0,
+              currentReps: 0,
+              noRepCount: 0,
+              currentWeight: null,
+              lastTiebreakSeconds: null,
+              finishTimeSeconds: null,
+              liveRank: null,
+              lastUpdatedAt: null,
+            },
+          ],
+        } as never,
+      ],
+      judges: [],
+      judgeNotes: [],
+      lastSyncedAt: '2026-01-01T10:00:00Z',
+    });
+
+    // Public STOMP broadcast arrives with RUNNING status & 25 reps, with judgeCode redacted
+    await persistHeatInCachedBundle({
+      id: 1,
+      workoutId: 10,
+      eventNumber: 1,
+      workoutName: 'W1',
+      divisionId: 1,
+      divisionName: 'RX',
+      arenaId: 1,
+      arenaName: 'Arena 1',
+      heatNumber: 1,
+      name: 'Heat 1',
+      scheduledStartTime: null,
+      durationMinutes: 10,
+      timer: {
+        status: 'RUNNING',
+        countdownSeconds: 10,
+        timerStartedAt: '2026-01-01T10:01:00Z',
+        timerPausedAt: null,
+        accumulatedPausedMillis: 0,
+        timerStoppedAt: null,
+        elapsedMillis: 30000,
+        serverTime: '2026-01-01T10:01:40Z',
+      },
+      lanes: [
+        {
+          id: 101,
+          laneNumber: 1,
+          participantId: 1,
+          participantName: 'Athlete A',
+          bibNumber: 1,
+          boxClub: null,
+          country: null,
+          judgeId: 7,
+          judgeName: 'Judge 7',
+          judgeCode: null,
+          liveStatus: 'ACTIVE',
+          currentBlockIndex: 0,
+          currentRound: 2,
+          currentMovementIndex: 0,
+          currentReps: 25,
+          noRepCount: 0,
+          currentWeight: null,
+          lastTiebreakSeconds: null,
+          finishTimeSeconds: null,
+          liveRank: 1,
+          lastUpdatedAt: '2026-01-01T10:01:40Z',
+        },
+      ],
+    } as never);
+
+    const bundle = await loadCachedBundle();
+    expect(bundle.arenas).toHaveLength(1);
+    expect(bundle.heats[0].timer.status).toBe('RUNNING');
+    expect(bundle.heats[0].lanes[0].currentReps).toBe(25);
+    expect(bundle.heats[0].lanes[0].judgeCode).toBe('J-007');
+
+    // isDraftAheadOfCachedLane detects reps, block advancement, weight, and terminal status
+    const baseLane = bundle.heats[0].lanes[0];
+    expect(
+      isDraftAheadOfCachedLane(
+        { ...baseLane, currentReps: 27 },
+        baseLane
+      )
+    ).toBe(true);
+    expect(
+      isDraftAheadOfCachedLane(
+        { ...baseLane, currentReps: 10 },
+        baseLane
+      )
+    ).toBe(false);
+    expect(
+      isDraftAheadOfCachedLane(
+        { ...baseLane, currentBlockIndex: 1, currentReps: 0 },
+        baseLane
+      )
+    ).toBe(true);
+    expect(
+      isDraftAheadOfCachedLane(
+        { ...baseLane, liveStatus: 'FINISHED', finishTimeSeconds: 95.5 },
+        baseLane
+      )
+    ).toBe(true);
   });
 });

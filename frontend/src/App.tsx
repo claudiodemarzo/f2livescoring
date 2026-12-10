@@ -21,6 +21,7 @@ import {
   flushOutbox,
   hasUnsyncedLocalFallbackProgress,
   isCountdownBlockingFinish,
+  isDraftAheadOfCachedLane,
   listOutbox,
   loadCachedBundle,
   loadFallbackPromotionCandidates,
@@ -29,6 +30,7 @@ import {
   markOutboxItemPending,
   mergeAndSaveCachedBundle,
   mergeHeatPreservingJudgeCodes,
+  persistHeatInCachedBundle,
   removeOutboxItem,
   saveLocalFallbackTimers,
   updateQueuedScorePinAndRetry,
@@ -157,6 +159,7 @@ export function App() {
   clockOffsetMsRef.current = clockOffsetMs;
   const promotingFallbackHeatsRef = useRef<Set<number>>(new Set());
   const deferredPromotionTimersRef = useRef<Record<number, number>>({});
+  const heatCacheFlushTimersRef = useRef<Record<number, number>>({});
   const latestHeatByIdRef = useRef<Record<number, HeatResponse>>({});
 
   // Network, WS, outbox & receipts
@@ -334,12 +337,44 @@ export function App() {
     deferredPromotionTimersRef.current = {};
   }, []);
 
-  // Cleanup any deferred countdown-finish promotion timers on unmount
+  const clearAllHeatCacheTimers = useCallback(() => {
+    for (const id of Object.values(heatCacheFlushTimersRef.current)) {
+      window.clearTimeout(id);
+    }
+    heatCacheFlushTimersRef.current = {};
+  }, []);
+
+  const schedulePersistHeatInCache = useCallback((heat: HeatResponse, immediate: boolean) => {
+    const existingTimer = heatCacheFlushTimersRef.current[heat.id];
+    if (immediate) {
+      if (existingTimer != null) {
+        window.clearTimeout(existingTimer);
+        delete heatCacheFlushTimersRef.current[heat.id];
+      }
+      persistHeatInCachedBundle(heat, judgesRef.current).catch(() => {});
+      return;
+    }
+    if (existingTimer != null) {
+      window.clearTimeout(existingTimer);
+    }
+    const targetHeatId = heat.id;
+    const reqGen = sessionGenRef.current;
+    heatCacheFlushTimersRef.current[targetHeatId] = window.setTimeout(() => {
+      delete heatCacheFlushTimersRef.current[targetHeatId];
+      if (sessionGenRef.current !== reqGen) return;
+      const latest = latestHeatByIdRef.current[targetHeatId];
+      if (!latest) return;
+      persistHeatInCachedBundle(latest, judgesRef.current).catch(() => {});
+    }, 450);
+  }, []);
+
+  // Cleanup any deferred countdown-finish promotion and heat-cache timers on unmount
   useEffect(() => {
     return () => {
       clearAllDeferredPromotionTimers();
+      clearAllHeatCacheTimers();
     };
-  }, [clearAllDeferredPromotionTimers]);
+  }, [clearAllDeferredPromotionTimers, clearAllHeatCacheTimers]);
 
   const promoteFallbackProgressForHeat = useCallback(
     async (incoming: HeatResponse, options?: { skipAutoFlush?: boolean }) => {
@@ -532,13 +567,25 @@ export function App() {
       const nextOffset = computeClockOffsetMs(incoming.timer.serverTime, Date.now());
       clockOffsetMsRef.current = nextOffset;
       setClockOffsetMs(nextOffset);
-      latestHeatByIdRef.current[incoming.id] = incoming;
+      const prevHeat = latestHeatByIdRef.current[incoming.id];
+      const merged = mergeHeatPreservingJudgeCodes(prevHeat, incoming, judgesRef.current);
+      latestHeatByIdRef.current[incoming.id] = merged;
       setHeats((prev) => {
-        const prevHeat = prev.find((h) => h.id === incoming.id);
-        const merged = mergeHeatPreservingJudgeCodes(prevHeat, incoming, judgesRef.current);
-        latestHeatByIdRef.current[incoming.id] = merged;
-        return prevHeat ? prev.map((h) => (h.id === incoming.id ? merged : h)) : [...prev, merged];
+        const existing = prev.find((h) => h.id === incoming.id);
+        const nextHeat = existing
+          ? mergeHeatPreservingJudgeCodes(existing, incoming, judgesRef.current)
+          : merged;
+        return existing ? prev.map((h) => (h.id === incoming.id ? nextHeat : h)) : [...prev, nextHeat];
       });
+
+      const timerChanged =
+        !prevHeat ||
+        prevHeat.timer.status !== merged.timer.status ||
+        prevHeat.timer.timerStartedAt !== merged.timer.timerStartedAt ||
+        prevHeat.timer.timerPausedAt !== merged.timer.timerPausedAt ||
+        prevHeat.timer.timerStoppedAt !== merged.timer.timerStoppedAt ||
+        prevHeat.timer.accumulatedPausedMillis !== merged.timer.accumulatedPausedMillis;
+      schedulePersistHeatInCache(merged, timerChanged);
 
       const hadFallback = Boolean(
         localFallbackTimersRef.current[incoming.id] ||
@@ -577,7 +624,7 @@ export function App() {
       // Preserve/enqueue local fallback progress and clear fallback timer once server starts heat
       promoteFallbackProgressForHeat(incoming);
     },
-    [promoteFallbackProgressForHeat, purgeResetHeatsState]
+    [promoteFallbackProgressForHeat, purgeResetHeatsState, schedulePersistHeatInCache]
   );
 
   // Full offline prefetch of event data
@@ -613,6 +660,7 @@ export function App() {
         setWorkouts(workoutsRes.value);
       }
       if (heatsRes.status === 'fulfilled') {
+        clearAllHeatCacheTimers();
         for (const h of heatsRes.value) {
           latestHeatByIdRef.current[h.id] = h;
         }
@@ -670,7 +718,7 @@ export function App() {
         setRefreshing(false);
       }
     }
-  }, [api, promoteFallbackProgressForHeat, purgeResetHeatsState]);
+  }, [api, clearAllHeatCacheTimers, promoteFallbackProgressForHeat, purgeResetHeatsState]);
 
   // Drain offline outbox queue (serialized with ref mutex to prevent concurrent duplicate flushes)
   const runOutboxFlush = useCallback(async () => {
@@ -926,9 +974,11 @@ export function App() {
     route.name === 'lane' || route.name === 'scorecard'
       ? `${route.heatId}:${route.laneNumber}`
       : null;
+  const activeLaneNumber =
+    route.name === 'lane' || route.name === 'scorecard' ? route.laneNumber : null;
 
   useEffect(() => {
-    if (!activeLaneKey || activeHeatId == null) return;
+    if (!activeLaneKey || activeHeatId == null || activeLaneNumber == null) return;
     let cancelled = false;
     const hydrationStartedAt = Date.now();
     Promise.all([
@@ -936,7 +986,8 @@ export function App() {
       kvGet<Record<number, LaneLiveCursor>>(`laneBlocks:${activeLaneKey}`),
       listOutbox(),
       loadLocalFallbackTimers(),
-    ]).then(([draft, blockDrafts, queued, savedFallbacks]) => {
+      effectiveOnlineRef.current ? Promise.resolve(null) : loadCachedBundle(),
+    ]).then(([draft, blockDrafts, queued, savedFallbacks, cachedBundle]) => {
       if (cancelled) return;
       if (blockDrafts && Object.keys(blockDrafts).length > 0) {
         setLocalBlockCursors((prev) => ({
@@ -951,14 +1002,42 @@ export function App() {
       const hasFallback = Boolean(
         savedFallbacks[activeHeatId] || localFallbackTimersRef.current[activeHeatId]
       );
-      if (hasQueued || hasFallback) {
-        setLocalCursors((prev) => ({ ...prev, [activeLaneKey]: draft }));
+      let offlineAheadDraft = false;
+      if (!effectiveOnlineRef.current && !hasQueued && !hasFallback) {
+        const cachedHeat =
+          latestHeatByIdRef.current[activeHeatId] ??
+          cachedBundle?.heats.find((h) => h.id === activeHeatId);
+        const cachedLane = cachedHeat?.lanes.find((l) => l.laneNumber === activeLaneNumber);
+        if (
+          cachedHeat &&
+          cachedHeat.timer.status !== 'SCHEDULED' &&
+          cachedLane &&
+          isDraftAheadOfCachedLane(draft, cachedLane)
+        ) {
+          offlineAheadDraft = true;
+        }
+      }
+      if (hasQueued || hasFallback || offlineAheadDraft) {
+        setLocalCursors((prev) => {
+          const existing = prev[activeLaneKey];
+          if (
+            !hasQueued &&
+            !hasFallback &&
+            existing &&
+            !isDraftAheadOfCachedLane(draft, existing)
+          ) {
+            return prev;
+          }
+          const next = { ...prev, [activeLaneKey]: draft };
+          localCursorsRef.current = next;
+          return next;
+        });
       }
     });
     return () => {
       cancelled = true;
     };
-  }, [activeLaneKey, activeHeatId]);
+  }, [activeLaneKey, activeHeatId, activeLaneNumber, effectiveOnline]);
 
   const activeHeat = useMemo(
     () => (activeHeatId != null ? heats.find((h) => h.id === activeHeatId) ?? null : null),
@@ -1426,6 +1505,7 @@ export function App() {
         onDisconnect={() => {
           clearSession();
           clearAllDeferredPromotionTimers();
+          clearAllHeatCacheTimers();
           latestHeatByIdRef.current = {};
           sessionGenRef.current += 1;
           setSessionGen((g) => g + 1);
