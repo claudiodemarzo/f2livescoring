@@ -288,37 +288,46 @@ export function JudgeLaneView({
   }
 
   // Physical keyboard shortcuts (Space = +1, N = No Rep, Z = Undo, T = Tiebreak, F = Finish)
-  useEffect(() => {
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (standardsOpen) return;
-      const tag = (e.target as HTMLElement | null)?.tagName;
-      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
-      if (e.metaKey || e.ctrlKey || e.altKey) return;
+  const keyHandlerRef = useRef<(e: KeyboardEvent) => void>(() => {});
+  keyHandlerRef.current = (e: KeyboardEvent) => {
+    if (e.repeat) return;
+    if (standardsOpen) return;
+    if (typeof document !== 'undefined' && document.querySelector('dialog[open]')) return;
+    const target = e.target as HTMLElement | null;
+    if (target?.closest('input, textarea, select, [contenteditable="true"], [contenteditable=""]')) {
+      return;
+    }
+    if (e.metaKey || e.ctrlKey || e.altKey) return;
 
-      if (e.code === 'Space') {
-        e.preventDefault();
-        if (guided.scoreType === 'WEIGHT') handleGoodLift();
-        else handleRepDelta(1);
-      } else if (e.key === '-' || e.key === 'Backspace') {
-        e.preventDefault();
-        if (guided.scoreType !== 'WEIGHT') handleRepDelta(-1);
-      } else if (prefs.trackNoReps && (e.key === 'n' || e.key === 'N')) {
-        e.preventDefault();
-        handleNoRep();
-      } else if (e.key === 'z' || e.key === 'Z') {
-        e.preventDefault();
-        handleUndo();
-      } else if (e.key === 't' || e.key === 'T') {
-        e.preventDefault();
-        handleTiebreak();
-      } else if (e.key === 'f' || e.key === 'F') {
-        e.preventDefault();
-        handleFinish();
-      }
-    };
+    if (e.code === 'Space') {
+      // Never hijack Space on focused buttons/links so keyboard activation works normally (AUD-11)
+      if (target?.closest('button, a, summary, [role="button"]')) return;
+      e.preventDefault();
+      if (guided.scoreType === 'WEIGHT') handleGoodLift();
+      else handleRepDelta(1);
+    } else if (e.key === '-' || e.key === 'Backspace') {
+      e.preventDefault();
+      if (guided.scoreType !== 'WEIGHT') handleRepDelta(-1);
+    } else if (prefs.trackNoReps && (e.key === 'n' || e.key === 'N')) {
+      e.preventDefault();
+      handleNoRep();
+    } else if (e.key === 'z' || e.key === 'Z') {
+      e.preventDefault();
+      handleUndo();
+    } else if (e.key === 't' || e.key === 'T') {
+      e.preventDefault();
+      handleTiebreak();
+    } else if (e.key === 'f' || e.key === 'F') {
+      e.preventDefault();
+      handleFinish();
+    }
+  };
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => keyHandlerRef.current(e);
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  });
+  }, []);
 
   const blocks = workout?.blocks
     ? [...workout.blocks].sort((a, b) => a.orderIndex - b.orderIndex)
