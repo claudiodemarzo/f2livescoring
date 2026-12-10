@@ -32,7 +32,7 @@ export interface ArenaResponse {
   id: number;
   name: string;
   laneCount: number;
-  location: string | null;
+  description: string | null;
   active: boolean;
 }
 

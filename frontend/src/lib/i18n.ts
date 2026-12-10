@@ -116,6 +116,21 @@ const DICT = {
     scoreConfirmed: 'Athlete Confirmed',
     scoreLockedReadOnly: 'This score is locked and cannot be edited by judges. Ask an Admin for changes.',
     scoreUnderAppealReadOnly: 'This score is under appeal and locked for judge edits. Only an Admin can modify it.',
+    scoreUnconfirmed: 'Unconfirmed',
+    judgeLabel: 'Judge',
+    noScoredBlocks: 'No scored blocks configured for this workout.',
+    penaltyRepsShort: 'penalty reps',
+    penaltyShort: 'penalty',
+    newPinPlaceholder: 'New 4-digit PIN (or empty)',
+    localReceipts: 'Local Receipts',
+    receiptSynced: 'SYNCED',
+    receiptLocal: 'LOCAL',
+    heatCompletedHeadNote: 'Heat marked COMPLETED. Official scores can still be validated or locked below.',
+    syncBtn: 'Sync',
+    swapTargetHeat: 'Target Heat',
+    movShort: 'Mov',
+    minusOneRep: '-1 Rep',
+    workoutLabel: 'Workout',
     invalidTime: 'Enter a valid completion time (MM:SS or MM:SS.cc).',
     invalidNumeric: 'Enter a valid numeric value.',
     invalidTiebreak: 'Enter a valid tiebreak time (MM:SS or MM:SS.cc) or leave it blank.',
@@ -300,6 +315,21 @@ const DICT = {
     scoreConfirmed: 'Confermato Atleta',
     scoreLockedReadOnly: 'Questo score è bloccato e non può essere modificato dai giudici. Chiedi a un Admin.',
     scoreUnderAppealReadOnly: 'Questo score è in ricorso e bloccato per i giudici. Solo un Admin può modificarlo.',
+    scoreUnconfirmed: 'Non confermato',
+    judgeLabel: 'Giudice',
+    noScoredBlocks: 'Nessun blocco con punteggio configurato per questo workout.',
+    penaltyRepsShort: 'rep penalità',
+    penaltyShort: 'penalità',
+    newPinPlaceholder: 'Nuovo PIN a 4 cifre (o vuoto)',
+    localReceipts: 'Ricevute Locali',
+    receiptSynced: 'SINCRONIZZATO',
+    receiptLocal: 'LOCALE',
+    heatCompletedHeadNote: 'Heat segnata come COMPLETATA. Gli score ufficiali possono essere ancora validati o bloccati qui sotto.',
+    syncBtn: 'Aggiorna',
+    swapTargetHeat: 'Heat Destinazione',
+    movShort: 'Mov',
+    minusOneRep: '-1 Rep',
+    workoutLabel: 'Workout',
     invalidTime: 'Inserisci un tempo valido (MM:SS o MM:SS.cc).',
     invalidNumeric: 'Inserisci un valore numerico valido.',
     invalidTiebreak: 'Inserisci un tiebreak valido (MM:SS o MM:SS.cc) oppure lascialo vuoto.',
@@ -395,6 +425,10 @@ const DICT = {
 } as const;
 
 export type I18nKey = keyof typeof DICT.en;
+
+export function getLocaleKeys(locale: Locale): string[] {
+  return Object.keys(DICT[locale]);
+}
 
 export function t(locale: Locale, key: I18nKey): string {
   return DICT[locale][key];

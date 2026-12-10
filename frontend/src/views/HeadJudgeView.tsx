@@ -362,7 +362,7 @@ export function HeadJudgeView({
 
             {status === 'COMPLETED' && (
               <div class="text-xs font-medium text-[var(--ink-muted)]">
-                Heat marked COMPLETED. Official scores can still be validated or locked below.
+                {t(locale, 'heatCompletedHeadNote')}
               </div>
             )}
           </div>
@@ -529,7 +529,7 @@ export function HeadJudgeView({
               class="btn-tactile flex h-8 items-center gap-1.5 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-elevated)] px-2.5 text-xs font-medium text-[var(--ink-secondary)]"
             >
               <IconRefresh size={13} class={loadingScores ? 'animate-spin' : ''} />
-              <span>Sync</span>
+              <span>{t(locale, 'syncBtn')}</span>
             </button>
           </div>
 
@@ -577,8 +577,10 @@ export function HeadJudgeView({
                       )}
                     </div>
                     <div class="text-[11px] text-[var(--ink-muted)]">
-                      {score.athleteConfirmed ? `✓ ${t(locale, 'scoreConfirmed')}` : 'Unconfirmed'}
-                      {score.judgeName ? ` · Judge: ${score.judgeName}` : ''}
+                      {score.athleteConfirmed
+                        ? `✓ ${t(locale, 'scoreConfirmed')}`
+                        : t(locale, 'scoreUnconfirmed')}
+                      {score.judgeName ? ` · ${t(locale, 'judgeLabel')}: ${score.judgeName}` : ''}
                       {score.notes ? ` · "${score.notes}"` : ''}
                     </div>
                   </div>
@@ -646,7 +648,7 @@ export function HeadJudgeView({
             >
               {heat.lanes.map((l) => (
                 <option key={l.id} value={l.laneNumber}>
-                  Lane {l.laneNumber} — {l.participantName || t(locale, 'emptyLane')}
+                  {t(locale, 'lane')} {l.laneNumber} — {l.participantName || t(locale, 'emptyLane')}
                 </option>
               ))}
             </select>
@@ -655,7 +657,7 @@ export function HeadJudgeView({
           <div class="grid grid-cols-1 gap-3 sm:grid-cols-2">
             <div>
               <label class="block text-xs font-semibold uppercase text-[var(--ink-secondary)]">
-                Target {t(locale, 'heat')}
+                {t(locale, 'swapTargetHeat')}
               </label>
               <select
                 value={targetHeatId}
@@ -669,7 +671,7 @@ export function HeadJudgeView({
               >
                 {sameWorkoutScheduledHeats.map((h) => (
                   <option key={h.id} value={h.id}>
-                    Heat {h.heatNumber} ({h.arenaName})
+                    {t(locale, 'heat')} {h.heatNumber} ({h.arenaName})
                   </option>
                 ))}
               </select>
@@ -686,7 +688,7 @@ export function HeadJudgeView({
               >
                 {targetHeatObj.lanes.map((l) => (
                   <option key={l.id} value={l.laneNumber}>
-                    Lane {l.laneNumber} — {l.participantName || t(locale, 'emptyLane')}
+                    {t(locale, 'lane')} {l.laneNumber} — {l.participantName || t(locale, 'emptyLane')}
                   </option>
                 ))}
               </select>

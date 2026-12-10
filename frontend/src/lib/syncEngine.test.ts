@@ -101,7 +101,7 @@ describe('syncEngine', () => {
     const initialSyncedAt = '2026-12-09T09:00:00.000Z';
     await saveCachedBundle({
       eventConfig: { id: 1, name: 'Milano Throwdown' } as never,
-      arenas: [{ id: 10, name: 'Main Arena', laneCount: 8, location: null, active: true }],
+      arenas: [{ id: 10, name: 'Main Arena', laneCount: 8, description: null, active: true }],
       workouts: [{ id: 20, name: 'Event 1' } as never],
       heats: [{ id: 30, heatNumber: 1 } as never],
       judges: [{ id: 40, code: 'J01' } as never],

@@ -215,6 +215,13 @@ export function App() {
     }
   }, []);
 
+  // Sync document language attribute with active locale (AUD-23.6)
+  useEffect(() => {
+    if (typeof document !== 'undefined') {
+      document.documentElement.lang = locale;
+    }
+  }, [locale]);
+
   // Browser back/forward sync
   useEffect(() => {
     const onPopState = () => {

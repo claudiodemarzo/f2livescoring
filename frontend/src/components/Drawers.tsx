@@ -73,18 +73,20 @@ export function JudgeNotesDrawer({
 
   return (
     <NativeDialog open={open} onClose={onClose} titleId="notes-drawer-title" variant="drawer">
-      <div class="flex items-center justify-between border-b border-[var(--border-hairline)] px-4 py-3.5">
-        <h1 id="notes-drawer-title" class="text-base font-semibold text-[var(--ink-primary)]">
-          {t(locale, 'judgeNotesTitle')}
-        </h1>
-        <button
-          type="button"
-          onClick={onClose}
-          class="btn-tactile flex h-8 w-8 items-center justify-center rounded-md border border-[var(--border-hairline)] bg-[var(--bg-elevated)] text-[var(--ink-secondary)]"
-          aria-label={t(locale, 'close')}
-        >
-          <IconX size={16} />
-        </button>
+      <div class="pt-safe border-b border-[var(--border-hairline)]">
+        <div class="flex items-center justify-between px-4 py-3.5">
+          <h1 id="notes-drawer-title" class="text-base font-semibold text-[var(--ink-primary)]">
+            {t(locale, 'judgeNotesTitle')}
+          </h1>
+          <button
+            type="button"
+            onClick={onClose}
+            class="btn-tactile flex h-8 w-8 items-center justify-center rounded-md border border-[var(--border-hairline)] bg-[var(--bg-elevated)] text-[var(--ink-secondary)]"
+            aria-label={t(locale, 'close')}
+          >
+            <IconX size={16} />
+          </button>
+        </div>
       </div>
 
       <div class="flex-1 space-y-2.5 overflow-y-auto p-4">
@@ -232,28 +234,30 @@ export function SyncQueueDrawer({
 
   return (
     <NativeDialog open={open} onClose={onClose} titleId="sync-drawer-title" variant="drawer">
-      <div class="flex items-center justify-between border-b border-[var(--border-hairline)] px-4 py-3.5">
-        <h1 id="sync-drawer-title" class="text-base font-semibold text-[var(--ink-primary)]">
-          {t(locale, 'syncQueueTitle')}
-        </h1>
-        <div class="flex items-center gap-2">
-          <button
-            type="button"
-            disabled={syncing}
-            onClick={onSyncNow}
-            class="btn-tactile flex h-8 items-center gap-1.5 rounded-md bg-[var(--accent)] px-3 text-xs font-semibold text-[var(--accent-ink)] disabled:opacity-50"
-          >
-            <IconRefresh size={13} class={syncing ? 'animate-spin' : ''} />
-            <span>{t(locale, 'syncNow')}</span>
-          </button>
-          <button
-            type="button"
-            onClick={onClose}
-            class="btn-tactile flex h-8 w-8 items-center justify-center rounded-md border border-[var(--border-hairline)] bg-[var(--bg-elevated)] text-[var(--ink-secondary)]"
-            aria-label={t(locale, 'close')}
-          >
-            <IconX size={16} />
-          </button>
+      <div class="pt-safe border-b border-[var(--border-hairline)]">
+        <div class="flex items-center justify-between px-4 py-3.5">
+          <h1 id="sync-drawer-title" class="text-base font-semibold text-[var(--ink-primary)]">
+            {t(locale, 'syncQueueTitle')}
+          </h1>
+          <div class="flex items-center gap-2">
+            <button
+              type="button"
+              disabled={syncing}
+              onClick={onSyncNow}
+              class="btn-tactile flex h-8 items-center gap-1.5 rounded-md bg-[var(--accent)] px-3 text-xs font-semibold text-[var(--accent-ink)] disabled:opacity-50"
+            >
+              <IconRefresh size={13} class={syncing ? 'animate-spin' : ''} />
+              <span>{t(locale, 'syncNow')}</span>
+            </button>
+            <button
+              type="button"
+              onClick={onClose}
+              class="btn-tactile flex h-8 w-8 items-center justify-center rounded-md border border-[var(--border-hairline)] bg-[var(--bg-elevated)] text-[var(--ink-secondary)]"
+              aria-label={t(locale, 'close')}
+            >
+              <IconX size={16} />
+            </button>
+          </div>
         </div>
       </div>
 
@@ -314,7 +318,7 @@ export function SyncQueueDrawer({
                             [item.key]: (e.target as HTMLInputElement).value.replace(/\D/g, '').slice(0, 4),
                           }))
                         }
-                        placeholder="New 4-digit PIN (or empty)"
+                        placeholder={t(locale, 'newPinPlaceholder')}
                         class="font-tabular h-9 flex-1 rounded-md border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 text-sm"
                       />
                       <button
@@ -361,7 +365,7 @@ export function SyncQueueDrawer({
         {receipts.length > 0 && (
           <div class="space-y-2 border-t border-[var(--border-hairline)] pt-4">
             <h2 class="font-tabular text-xs font-bold tracking-wider uppercase text-[var(--ink-muted)]">
-              Local Receipts ({receipts.length})
+              {t(locale, 'localReceipts')} ({receipts.length})
             </h2>
             <div class="divide-y divide-[var(--border-hairline)] rounded-md border border-[var(--border-hairline)] bg-[var(--bg-elevated)]">
               {receipts.slice(0, 20).map((r) => (
@@ -379,7 +383,7 @@ export function SyncQueueDrawer({
                         : 'bg-[var(--signal-warn-soft)] text-[var(--signal-warn)]'
                     }`}
                   >
-                    {r.synced ? 'SYNCED' : 'LOCAL'}
+                    {r.synced ? t(locale, 'receiptSynced') : t(locale, 'receiptLocal')}
                   </span>
                 </div>
               ))}
@@ -445,18 +449,20 @@ export function SettingsDrawer({
 }: SettingsDrawerProps) {
   return (
     <NativeDialog open={open} onClose={onClose} titleId="settings-drawer-title" variant="drawer">
-      <div class="flex items-center justify-between border-b border-[var(--border-hairline)] px-4 py-3.5">
-        <h1 id="settings-drawer-title" class="text-base font-semibold text-[var(--ink-primary)]">
-          {t(locale, 'settingsTitle')}
-        </h1>
-        <button
-          type="button"
-          onClick={onClose}
-          class="btn-tactile flex h-8 w-8 items-center justify-center rounded-md border border-[var(--border-hairline)] bg-[var(--bg-elevated)] text-[var(--ink-secondary)]"
-          aria-label={t(locale, 'close')}
-        >
-          <IconX size={16} />
-        </button>
+      <div class="pt-safe border-b border-[var(--border-hairline)]">
+        <div class="flex items-center justify-between px-4 py-3.5">
+          <h1 id="settings-drawer-title" class="text-base font-semibold text-[var(--ink-primary)]">
+            {t(locale, 'settingsTitle')}
+          </h1>
+          <button
+            type="button"
+            onClick={onClose}
+            class="btn-tactile flex h-8 w-8 items-center justify-center rounded-md border border-[var(--border-hairline)] bg-[var(--bg-elevated)] text-[var(--ink-secondary)]"
+            aria-label={t(locale, 'close')}
+          >
+            <IconX size={16} />
+          </button>
+        </div>
       </div>
 
       <div class="flex-1 space-y-5 overflow-y-auto p-4">

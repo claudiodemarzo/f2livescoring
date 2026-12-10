@@ -153,11 +153,11 @@ export function TopBar({
                     : t(locale, 'offline')}
               </span>
               {conflictCount > 0 ? (
-                <span class="rounded-sm bg-[var(--signal-danger)] px-1 py-0.2 text-[10px] text-[var(--signal-danger-ink)]">
+                <span class="rounded-sm bg-[var(--signal-danger)] px-1 py-0.5 text-[10px] text-[var(--signal-danger-ink)]">
                   !{conflictCount}
                 </span>
               ) : pendingCount > 0 ? (
-                <span class="rounded-sm bg-[var(--signal-warn)] px-1 py-0.2 text-[10px] text-[var(--signal-warn-ink)]">
+                <span class="rounded-sm bg-[var(--signal-warn)] px-1 py-0.5 text-[10px] text-[var(--signal-warn-ink)]">
                   {pendingCount}
                 </span>
               ) : null}

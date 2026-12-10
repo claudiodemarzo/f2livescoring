@@ -571,7 +571,7 @@ export function JudgeLaneView({
                       : 'border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--ink-secondary)]'
                   }`}
                 >
-                  {b.scoreLabel || b.name || `Block ${idx + 1}`}
+                  {b.scoreLabel || b.name || `${t(locale, 'block')} ${idx + 1}`}
                 </button>
               ))}
             </div>
@@ -751,7 +751,7 @@ export function JudgeLaneView({
 
                   <div>
                     <div class="text-[10px] font-semibold uppercase text-[var(--ink-muted)]">
-                      Mov
+                      {t(locale, 'movShort')}
                     </div>
                     <div class="mt-1 flex items-center justify-center gap-1">
                       <button
@@ -798,7 +798,7 @@ export function JudgeLaneView({
 
                   <div>
                     <div class="text-[10px] font-semibold uppercase text-[var(--ink-muted)]">
-                      -1 Rep
+                      {t(locale, 'minusOneRep')}
                     </div>
                     <div class="mt-1 flex justify-center">
                       <button
@@ -1105,7 +1105,9 @@ export function JudgeLaneView({
         <div class="space-y-4 overflow-y-auto p-5 text-sm">
           {workout?.description && (
             <div>
-              <div class="text-xs font-bold uppercase text-[var(--ink-muted)]">Workout</div>
+              <div class="text-xs font-bold uppercase text-[var(--ink-muted)]">
+                {t(locale, 'workoutLabel')}
+              </div>
               <p class="mt-1 whitespace-pre-wrap text-[var(--ink-primary)]">
                 {workout.description}
               </p>

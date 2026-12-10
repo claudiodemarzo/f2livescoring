@@ -238,7 +238,7 @@ export function ScorecardView({
   if (!activeBlock || !lane.participantId) {
     return (
       <main class="mx-auto max-w-xl p-6 text-center text-sm text-[var(--ink-muted)]">
-        No scored blocks configured for this workout.
+        {t(locale, 'noScoredBlocks')}
       </main>
     );
   }
@@ -255,7 +255,8 @@ export function ScorecardView({
     initialDraftForBlock(activeBlock, cursorForBlock(activeBlock.id), existingScore);
   const scoreType = resolveBlockScoreType(activeBlock);
   const unitLabel = unitToShortLabel(activeBlock.movements[0]?.unit, scoreType);
-  const blockLabel = activeBlock.scoreLabel || activeBlock.name || `Block ${activeBlock.orderIndex + 1}`;
+  const blockLabel =
+    activeBlock.scoreLabel || activeBlock.name || `${t(locale, 'block')} ${activeBlock.orderIndex + 1}`;
   const summaryPreview = computeSummaryDisplay(activeBlock, draft);
 
   function updateDraft(patch: Partial<BlockDraft>) {
@@ -420,12 +421,12 @@ export function ScorecardView({
       {/* Athlete & Heat Banner */}
       <section class="rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-4">
         <div class="flex items-center justify-between gap-2">
-          <div class="flex items-center gap-3">
-            <span class="font-tabular flex h-11 w-11 items-center justify-center rounded-md bg-[var(--ink-primary)] text-base font-bold text-[var(--bg-canvas)]">
+          <div class="flex min-w-0 items-center gap-3">
+            <span class="font-tabular flex h-11 w-11 shrink-0 items-center justify-center rounded-md bg-[var(--ink-primary)] text-base font-bold text-[var(--bg-canvas)]">
               L{lane.laneNumber}
             </span>
-            <div>
-              <h1 class="text-lg font-semibold leading-tight text-[var(--ink-primary)]">
+            <div class="min-w-0">
+              <h1 class="truncate text-lg font-semibold leading-tight text-[var(--ink-primary)]">
                 {lane.participantName}
                 {lane.bibNumber != null && (
                   <span class="font-tabular ml-2 text-sm font-normal text-[var(--ink-muted)]">
@@ -433,7 +434,7 @@ export function ScorecardView({
                   </span>
                 )}
               </h1>
-              <div class="text-xs text-[var(--ink-secondary)]">
+              <div class="truncate text-xs text-[var(--ink-secondary)]">
                 H{heat.heatNumber} · E{heat.eventNumber} {heat.workoutName} · {heat.divisionName}
               </div>
             </div>
@@ -442,7 +443,7 @@ export function ScorecardView({
           <button
             type="button"
             onClick={onBackToLane}
-            class="btn-tactile h-9 rounded-md border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-3 text-xs font-semibold text-[var(--ink-primary)]"
+            class="btn-tactile h-9 shrink-0 rounded-md border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-3 text-xs font-semibold text-[var(--ink-primary)]"
           >
             {t(locale, 'openLane')}
           </button>
@@ -821,12 +822,12 @@ export function ScorecardView({
                       {draft.tiebreakText && <span class="font-tabular">TB {draft.tiebreakText}</span>}
                       {Number(draft.penaltyRepsText) > 0 && (
                         <span class="font-tabular text-[var(--signal-danger)]">
-                          -{draft.penaltyRepsText} penalty reps
+                          -{draft.penaltyRepsText} {t(locale, 'penaltyRepsShort')}
                         </span>
                       )}
                       {Number(draft.penaltySecondsText) > 0 && (
                         <span class="font-tabular text-[var(--signal-danger)]">
-                          +{draft.penaltySecondsText}s penalty
+                          +{draft.penaltySecondsText}s {t(locale, 'penaltyShort')}
                         </span>
                       )}
                     </div>

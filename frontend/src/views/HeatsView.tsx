@@ -143,11 +143,11 @@ export function HeatsView({
       {laneLock && (
         <section class="rounded-lg border-2 border-[var(--accent)] bg-[var(--bg-surface)] p-4">
           <div class="flex flex-wrap items-center justify-between gap-2">
-            <div class="flex items-center gap-2">
-              <span class="flex h-7 w-7 items-center justify-center rounded-sm bg-[var(--accent)] text-[var(--accent-ink)]">
+            <div class="flex min-w-0 items-center gap-2">
+              <span class="flex h-7 w-7 shrink-0 items-center justify-center rounded-sm bg-[var(--accent)] text-[var(--accent-ink)]">
                 <IconLock size={15} />
               </span>
-              <div>
+              <div class="min-w-0">
                 <div class="font-tabular text-[11px] font-bold tracking-widest uppercase text-[var(--accent)]">
                   {t(locale, 'laneLockActive')} {laneLock.laneNumber} · {laneLock.arenaName}
                 </div>
@@ -390,7 +390,11 @@ export function HeatsView({
                               ? t(locale, 'unlockLane')
                               : t(locale, 'lockThisLane')
                           }
-                          aria-label={t(locale, 'lockThisLane')}
+                          aria-label={
+                            isLockedHere
+                              ? t(locale, 'unlockLane')
+                              : t(locale, 'lockThisLane')
+                          }
                           class={`btn-tactile flex h-8 w-8 shrink-0 items-center justify-center rounded-md border ${
                             isLockedHere
                               ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]'
