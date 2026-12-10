@@ -859,7 +859,7 @@ export function JudgeLaneView({
                   type="button"
                   disabled={!judgingUnlocked}
                   onClick={handleGoodLift}
-                  class="pad-key flex min-h-28 flex-col items-center justify-center rounded-lg bg-[var(--signal-live)] text-[var(--signal-live-ink)] disabled:opacity-40"
+                  class="pad-key flex min-h-24 flex-col items-center justify-center rounded-lg bg-[var(--signal-live)] text-[var(--signal-live-ink)] disabled:opacity-40"
                 >
                   <IconCheck size={28} />
                   <span class="font-tabular mt-1 text-lg font-bold tracking-wide">
@@ -871,7 +871,7 @@ export function JudgeLaneView({
                     type="button"
                     disabled={!judgingUnlocked}
                     onClick={handleNoRep}
-                    class="pad-key flex min-h-28 flex-col items-center justify-center rounded-lg border-2 border-[var(--signal-danger)] bg-[var(--signal-danger-soft)] text-[var(--signal-danger)] disabled:opacity-40"
+                    class="pad-key flex min-h-24 flex-col items-center justify-center rounded-lg border-2 border-[var(--signal-danger)] bg-[var(--signal-danger-soft)] text-[var(--signal-danger)] disabled:opacity-40"
                   >
                     <span class="font-tabular text-lg font-bold tracking-wide">
                       {t(locale, 'noLift')}
@@ -882,6 +882,16 @@ export function JudgeLaneView({
                   </button>
                 )}
               </div>
+
+              <button
+                type="button"
+                disabled={undoStack.length === 0}
+                onClick={handleUndo}
+                class="pad-key flex h-12 w-full items-center justify-center gap-1.5 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-elevated)] text-xs font-bold tracking-wider uppercase text-[var(--ink-secondary)] disabled:opacity-35"
+              >
+                <IconUndo size={16} />
+                <span>{t(locale, 'undo')}</span>
+              </button>
             </div>
           ) : (
             /* Standard Circle21 Rep / Time / Distance / Cal Tactile Pad */
