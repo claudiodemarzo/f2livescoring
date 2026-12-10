@@ -16,6 +16,7 @@ import { clearSession, loadSession, saveSession, type SessionConfig } from './li
 import { F2StompManager, type WsConnectionState } from './lib/stompClient';
 import {
   buildBackupExportJson,
+  createSessionSingleFlight,
   enqueueJudgeNote,
   enqueueLiveUpdate,
   flushOutbox,
@@ -188,8 +189,7 @@ export function App() {
   const authRequiredRef = useRef(authRequired);
   authRequiredRef.current = authRequired;
   const [sessionGen, setSessionGen] = useState(0);
-  const sessionGenRef = useRef(sessionGen);
-  sessionGenRef.current = sessionGen;
+  const sessionGenRef = useRef(0);
 
   // Drawers & dialogs
   const [notesOpen, setNotesOpen] = useState(false);
@@ -212,9 +212,18 @@ export function App() {
   const stompRef = useRef<F2StompManager | null>(null);
   const outboxRef = useRef<OutboxItem[]>(outbox);
   outboxRef.current = outbox;
-  const syncingOutboxRef = useRef(false);
-  const pendingFlushRef = useRef(false);
+  const outboxSingleFlightRef = useRef(createSessionSingleFlight(() => sessionGenRef.current));
+  const reconcileSingleFlightRef = useRef(createSessionSingleFlight(() => sessionGenRef.current));
   const runOutboxFlushRef = useRef<() => Promise<void>>(async () => {});
+
+  const resetSessionPipelines = useCallback(() => {
+    sessionGenRef.current += 1;
+    setSessionGen(sessionGenRef.current);
+    reconcileSingleFlightRef.current.reset();
+    outboxSingleFlightRef.current.reset();
+    setRefreshing(false);
+    setSyncingOutbox(false);
+  }, []);
 
   const api = useMemo(
     () =>
@@ -779,30 +788,29 @@ export function App() {
     }
   }, [api, clearAllHeatCacheTimers, promoteFallbackProgressForHeat, purgeResetHeatsState]);
 
-  // Drain offline outbox queue (serialized with ref mutex to prevent concurrent duplicate flushes)
+  // Drain offline outbox queue (isolated per session generation so a stalled prior session never blocks a new one — AUD4-2)
   const runOutboxFlush = useCallback(async () => {
     if (!api) return;
-    if (syncingOutboxRef.current) {
-      pendingFlushRef.current = true;
-      return;
-    }
     const reqGen = sessionGenRef.current;
-    syncingOutboxRef.current = true;
-    try {
-      do {
-        pendingFlushRef.current = false;
+    return outboxSingleFlightRef.current.run(reqGen, async () => {
+      try {
         const currentQueue = await listOutbox();
-        if (sessionGenRef.current !== reqGen) break;
+        if (sessionGenRef.current !== reqGen) return;
         if (!currentQueue.some((i) => i.status === 'pending')) {
           setOutbox(currentQueue);
-          break;
+          return;
         }
         setSyncingOutbox(true);
-        const res = await flushOutbox(api);
-        if (sessionGenRef.current !== reqGen) break;
+        const res = await flushOutbox(api, {
+          isStale: () => sessionGenRef.current !== reqGen,
+        });
+        if (sessionGenRef.current !== reqGen) return;
         if (res.authRequired) {
+          authRequiredRef.current = true;
           setAuthRequired(true);
+          outboxSingleFlightRef.current.reset();
         } else if (res.syncedCount > 0) {
+          authRequiredRef.current = false;
           setAuthRequired(false);
         }
         for (const h of res.updatedHeats) {
@@ -819,49 +827,32 @@ export function App() {
           listOutbox(),
           loadLocalReceipts(),
         ]);
-        if (sessionGenRef.current !== reqGen) break;
+        if (sessionGenRef.current !== reqGen) return;
         outboxRef.current = updatedQueue;
         setOutbox(updatedQueue);
         setReceipts(updatedReceipts);
-        if (res.authRequired || res.syncedCount === 0) break;
-      } while (pendingFlushRef.current);
-    } finally {
-      syncingOutboxRef.current = false;
-      setSyncingOutbox(false);
-    }
+      } finally {
+        if (sessionGenRef.current === reqGen) {
+          setSyncingOutbox(false);
+        }
+      }
+    });
   }, [api, mergeHeatFromServer]);
 
   runOutboxFlushRef.current = runOutboxFlush;
   const mergeHeatFromServerRef = useRef(mergeHeatFromServer);
   mergeHeatFromServerRef.current = mergeHeatFromServer;
 
-  // Unified reconnect pipeline: refresh server state (awaiting reset purges + fallback promotion) BEFORE flushing outbox (E2E3-1, E2E3-2, AUD3-4)
-  const reconcilingRef = useRef<Promise<void> | null>(null);
-  const pendingReconcileRef = useRef(false);
+  // Unified reconnect pipeline: refresh server state (awaiting reset purges + fallback promotion) BEFORE flushing outbox (E2E3-1, E2E3-2, AUD3-4, AUD4-2)
   const reconcileAndFlush = useCallback(async () => {
     if (!api) return;
-    if (reconcilingRef.current) {
-      pendingReconcileRef.current = true;
-      await reconcilingRef.current;
-      return;
-    }
     const reqGen = sessionGenRef.current;
-    const run = (async () => {
-      do {
-        pendingReconcileRef.current = false;
-        const reachable = await refreshAllData();
-        if (sessionGenRef.current !== reqGen) break;
-        if (!reachable || sessionRef.current?.offlineOnly || authRequiredRef.current) continue;
-        await runOutboxFlush();
-        if (sessionGenRef.current !== reqGen) break;
-      } while (pendingReconcileRef.current);
-    })().finally(() => {
-      if (reconcilingRef.current === run) {
-        reconcilingRef.current = null;
-      }
+    return reconcileSingleFlightRef.current.run(reqGen, async () => {
+      const reachable = await refreshAllData();
+      if (sessionGenRef.current !== reqGen) return;
+      if (!reachable || sessionRef.current?.offlineOnly || authRequiredRef.current) return;
+      await runOutboxFlush();
     });
-    reconcilingRef.current = run;
-    return run;
   }, [api, refreshAllData, runOutboxFlush]);
 
   const reconcileAndFlushRef = useRef(reconcileAndFlush);
@@ -893,9 +884,13 @@ export function App() {
               canAdmin: me.canAdmin,
             };
             saveSession(upgraded);
+            sessionRef.current = upgraded;
+            resetSessionPipelines();
             setSession(upgraded);
+            authRequiredRef.current = false;
             setAuthRequired(false);
           } else {
+            authRequiredRef.current = true;
             setAuthRequired(true);
           }
         })
@@ -903,13 +898,14 @@ export function App() {
           if (cancelledFn?.()) return;
           if (err instanceof ApiError && !err.isNetworkError) {
             setServerReachable(true);
+            authRequiredRef.current = true;
             setAuthRequired(true);
           } else {
             setServerReachable(false);
           }
         });
     },
-    []
+    [resetSessionPipelines]
   );
 
   // Connect STOMP + initial prefetch when session becomes active (or re-authenticated via sessionGen — AUD2-5)
@@ -1375,11 +1371,15 @@ export function App() {
           cachedEvent={eventConfig}
           hasCachedSession={Boolean(eventConfig && heats.length > 0)}
           onAuthenticated={(newSession, loadedJudges) => {
+            clearAllDeferredPromotionTimers();
+            clearAllHeatCacheTimers();
+            resetSessionPipelines();
             saveSession(newSession);
+            sessionRef.current = newSession;
             setSession(newSession);
             setServerReachable(true);
+            authRequiredRef.current = false;
             setAuthRequired(false);
-            setSessionGen((g) => g + 1);
             if (loadedJudges.length > 0) setJudges(loadedJudges);
             navigate({ name: 'heats' }, true);
           }}
@@ -1591,11 +1591,10 @@ export function App() {
           clearAllDeferredPromotionTimers();
           clearAllHeatCacheTimers();
           latestHeatByIdRef.current = {};
-          pendingReconcileRef.current = false;
-          pendingFlushRef.current = false;
-          sessionGenRef.current += 1;
-          setSessionGen((g) => g + 1);
+          resetSessionPipelines();
+          sessionRef.current = null;
           setSession(null);
+          authRequiredRef.current = false;
           setAuthRequired(false);
           setUnreadNotes(0);
           seenNoteIdsRef.current.clear();

@@ -3,6 +3,7 @@ import { ApiError } from './api';
 import { clearMemoryForTests, kvSet } from './idb';
 import {
   buildBackupExportJson,
+  createSessionSingleFlight,
   enqueueJudgeNote,
   enqueueLiveUpdate,
   enqueueScoreSubmission,
@@ -736,5 +737,81 @@ describe('syncEngine', () => {
     expect(
       shouldPreserveLocalFallbackCursor('COMPLETED', false, zeroedServerLane, zeroedServerLane)
     ).toBe(false);
+  });
+
+  it('isolates session single-flight mutex and outbox flush across session switches while prior requests are stalled (AUD4-2)', async () => {
+    // 1. SessionSingleFlight: stalled Session A never swallows Session B
+    let currentGen = 1;
+    const sf = createSessionSingleFlight(() => currentGen);
+    let resolveA!: () => void;
+    const calls: string[] = [];
+
+    const runA = sf.run(1, async () => {
+      calls.push('A-start');
+      await new Promise<void>((r) => {
+        resolveA = r;
+      });
+      calls.push('A-end');
+    });
+
+    // Coalesced call within Session A queues a trailing run only if still on gen 1
+    const runACoalesced = sf.run(1, async () => {
+      calls.push('A-should-not-run-after-switch');
+    });
+    expect(runACoalesced).toBe(runA);
+
+    // Switch to Session B while Session A is still stalled
+    currentGen = 2;
+    sf.reset();
+    await sf.run(2, async () => {
+      calls.push('B-run');
+    });
+    expect(calls).toEqual(['A-start', 'B-run']);
+
+    // Stalled Session A finally finishes — must NOT re-run A or affect gen 2
+    resolveA();
+    await runA;
+    expect(calls).toEqual(['A-start', 'B-run', 'A-end']);
+
+    // 2. flushOutbox: stalled Session A apiA must not block Session B apiB or corrupt outbox on late error
+    await enqueueLiveUpdate(2, 1, 'H2 · L1', { currentReps: 18, liveStatus: 'ACTIVE' });
+
+    let staleA = false;
+    let markApiACalled!: () => void;
+    const apiACalled = new Promise<void>((r) => {
+      markApiACalled = r;
+    });
+    let rejectStalledA!: (err: unknown) => void;
+    const apiA = {
+      updateLaneLive: vi.fn(
+        () =>
+          new Promise<never>((_res, rej) => {
+            rejectStalledA = rej;
+            markApiACalled();
+          })
+      ),
+      submitScore: vi.fn(),
+      postJudgeNote: vi.fn(),
+    };
+    const apiB = {
+      updateLaneLive: vi.fn().mockResolvedValue({ id: 2, lanes: [], timer: { status: 'RUNNING' } }),
+      submitScore: vi.fn(),
+      postJudgeNote: vi.fn(),
+    };
+
+    const flushA = flushOutbox(apiA, { isStale: () => staleA });
+    await apiACalled;
+
+    // Disconnect Session A while apiA is mid-flight and flush immediately with Session B
+    staleA = true;
+    const resB = await flushOutbox(apiB, { isStale: () => false });
+    expect(apiB.updateLaneLive).toHaveBeenCalledTimes(1);
+    expect(resB.syncedCount).toBe(1);
+    expect(await listOutbox()).toHaveLength(0);
+
+    // Late 409/network rejection from Session A must not re-add or mark anything as conflict
+    rejectStalledA(new ApiError('Stale conflict', 409, false));
+    await flushA;
+    expect(await listOutbox()).toHaveLength(0);
   });
 });

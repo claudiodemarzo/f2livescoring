@@ -117,6 +117,54 @@ function withOutboxKeyLock<T>(key: string, fn: () => Promise<T>): Promise<T> {
 }
 
 let activeFlush: Promise<FlushResult> | null = null;
+let activeFlushApi: object | null = null;
+
+export interface SessionSingleFlight {
+  run: (gen: number, fn: () => Promise<void>) => Promise<void>;
+  reset: () => void;
+}
+
+/**
+ * Coalesces concurrent calls within the same session generation into at most one active
+ * execution + one trailing rerun, while immediately isolating a new session generation
+ * so a stalled previous-session request can never swallow or block the new session (AUD4-2).
+ */
+export function createSessionSingleFlight(getCurrentGen: () => number): SessionSingleFlight {
+  let activeRun: Promise<void> | null = null;
+  let activeGen = -1;
+  let pendingForGen = -1;
+
+  const run = (gen: number, fn: () => Promise<void>): Promise<void> => {
+    if (getCurrentGen() !== gen) return Promise.resolve();
+    if (activeRun && activeGen === gen) {
+      pendingForGen = gen;
+      return activeRun;
+    }
+    activeGen = gen;
+    pendingForGen = -1;
+    const p = (async () => {
+      do {
+        pendingForGen = -1;
+        await fn();
+      } while (pendingForGen === gen && getCurrentGen() === gen);
+    })().finally(() => {
+      if (activeRun === p) {
+        activeRun = null;
+        activeGen = -1;
+      }
+    });
+    activeRun = p;
+    return p;
+  };
+
+  const reset = () => {
+    activeRun = null;
+    activeGen = -1;
+    pendingForGen = -1;
+  };
+
+  return { run, reset };
+}
 
 export async function loadCachedBundle(): Promise<CachedEventBundle> {
   const bundle = await kvGet<CachedEventBundle>(CACHE_KEY_BUNDLE);
@@ -559,22 +607,26 @@ export interface FlushResult {
  * - 400 / 403 / 404 / 409: isolates item as 'conflict' with server reason so other items still sync.
  */
 export function flushOutbox(
-  api: Pick<F2ApiClient, 'updateLaneLive' | 'submitScore' | 'postJudgeNote'>
+  api: Pick<F2ApiClient, 'updateLaneLive' | 'submitScore' | 'postJudgeNote'>,
+  options?: { isStale?: () => boolean }
 ): Promise<FlushResult> {
-  if (activeFlush) {
+  if (activeFlush && activeFlushApi === api) {
     return activeFlush;
   }
-  const run = flushOutboxInternal(api).finally(() => {
+  const run = flushOutboxInternal(api, options).finally(() => {
     if (activeFlush === run) {
       activeFlush = null;
+      activeFlushApi = null;
     }
   });
   activeFlush = run;
+  activeFlushApi = api;
   return run;
 }
 
 async function flushOutboxInternal(
-  api: Pick<F2ApiClient, 'updateLaneLive' | 'submitScore' | 'postJudgeNote'>
+  api: Pick<F2ApiClient, 'updateLaneLive' | 'submitScore' | 'postJudgeNote'>,
+  options?: { isStale?: () => boolean }
 ): Promise<FlushResult> {
   const items = await listOutbox();
   const updatedHeats: HeatResponse[] = [];
@@ -588,6 +640,7 @@ async function flushOutboxInternal(
   const sorted = [...items].sort((a, b) => orderWeight(a.kind) - orderWeight(b.kind) || a.createdAt.localeCompare(b.createdAt));
 
   for (const item of sorted) {
+    if (options?.isStale?.()) break;
     if (item.status === 'conflict') continue;
     const expectedRev = item.revision;
 
@@ -595,13 +648,16 @@ async function flushOutboxInternal(
       let submittedScore: ScoreResponse | null = null;
       if (item.kind === 'LIVE_UPDATE') {
         const heat = await api.updateLaneLive(item.heatId, item.laneNumber, item.payload);
+        if (options?.isStale?.()) break;
         updatedHeats.push(heat);
       } else if (item.kind === 'SUBMIT_SCORE') {
         const score = await api.submitScore(item.payload);
+        if (options?.isStale?.()) break;
         submittedScores.push(score);
         submittedScore = score;
       } else {
         const note = await api.postJudgeNote(item.payload);
+        if (options?.isStale?.()) break;
         postedNotes.push(note);
       }
       // Only remove (and mark receipt synced) if no newer snapshot superseded this key while HTTP was in flight (AUD-4, AUD2-9)
@@ -626,6 +682,7 @@ async function flushOutboxInternal(
       }
       syncedCount++;
     } catch (err) {
+      if (options?.isStale?.()) break;
       if (err instanceof ApiError) {
         if (err.status === 401) {
           authRequired = true;
