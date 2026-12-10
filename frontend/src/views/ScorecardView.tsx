@@ -782,121 +782,135 @@ export function ScorecardView({
         variant="fullscreen"
         closedBy="none"
       >
-        <div class="flex h-full flex-col justify-between p-5">
-          <div>
-            <div class="flex items-center justify-between border-b border-[var(--border-hairline)] pb-3">
-              <div class="flex items-center gap-2 text-xs font-bold tracking-wider uppercase text-[var(--accent)]">
-                <IconLock size={14} />
-                <span>{t(locale, 'athletePinTitle')}</span>
-              </div>
+        <div class="pt-safe pb-safe flex min-h-0 flex-1 flex-col overflow-y-auto">
+          <div class="flex min-h-full flex-col justify-between gap-3 px-4 py-3 sm:p-5">
+            <div class="flex shrink-0 items-center justify-between gap-2 border-b border-[var(--border-hairline)] pb-2.5">
+              <h1
+                id="athlete-pin-title"
+                class="flex min-w-0 items-center gap-1.5 text-xs font-bold tracking-wider uppercase text-[var(--accent)]"
+              >
+                <IconLock size={14} class="shrink-0" />
+                <span class="truncate">{t(locale, 'athletePinTitle')}</span>
+              </h1>
               <button
                 type="button"
                 onClick={() => setPinModalOpen(false)}
-                class="btn-tactile h-8 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-recessed)] px-2.5 text-xs font-semibold text-[var(--ink-secondary)]"
+                class="btn-tactile min-h-8 shrink-0 whitespace-nowrap rounded-md border border-[var(--border-hairline)] bg-[var(--bg-recessed)] px-2.5 py-1 text-xs font-semibold text-[var(--ink-secondary)]"
               >
                 {t(locale, 'exitAthleteMode')}
               </button>
             </div>
 
-            <div class="mt-4 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-recessed)] p-4 text-center">
-              <div class="text-xs font-semibold uppercase text-[var(--ink-muted)]">
-                {lane.participantName} {lane.bibNumber != null ? `· #${lane.bibNumber}` : ''}
-              </div>
-              <div class="mt-0.5 text-xs text-[var(--ink-secondary)]">
-                E{heat.eventNumber} · {heat.workoutName} ({blockLabel})
-              </div>
-              <div class="font-tabular mt-2 text-4xl font-bold tracking-tight text-[var(--ink-primary)]">
-                {summaryPreview}
-              </div>
-              <div class="mt-1.5 flex flex-wrap justify-center gap-3 text-xs text-[var(--ink-secondary)]">
-                {draft.tiebreakText && <span class="font-tabular">TB {draft.tiebreakText}</span>}
-                {Number(draft.penaltyRepsText) > 0 && (
-                  <span class="font-tabular text-[var(--signal-danger)]">
-                    -{draft.penaltyRepsText} penalty reps
-                  </span>
-                )}
-                {Number(draft.penaltySecondsText) > 0 && (
-                  <span class="font-tabular text-[var(--signal-danger)]">
-                    +{draft.penaltySecondsText}s penalty
-                  </span>
-                )}
-              </div>
-            </div>
-
-            <p class="mt-3 text-center text-xs text-[var(--ink-secondary)]">
-              {t(locale, 'athletePinSubtitle')}
-            </p>
-
-            {!isOnline && (
-              <div class="mt-2 rounded-md border border-[var(--signal-warn)] bg-[var(--signal-warn-soft)] px-3 py-2 text-center text-xs font-medium text-[var(--signal-warn)]">
-                {t(locale, 'athletePinQueued')}
-              </div>
-            )}
-
-            {/* 4-digit PIN slots */}
-            <div class="mt-4 flex justify-center gap-3">
-              {[0, 1, 2, 3].map((i) => {
-                const filled = i < athletePin.length;
-                return (
-                  <div
-                    key={i}
-                    class={`font-tabular flex h-14 w-13 items-center justify-center rounded-md border-2 text-2xl font-bold ${
-                      filled
-                        ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--ink-primary)]'
-                        : 'border-[var(--border-strong)] bg-[var(--bg-recessed)] text-[var(--ink-muted)]'
-                    }`}
-                  >
-                    {filled ? '●' : ''}
+            <div class="f2-pin-body flex flex-1 flex-col justify-between gap-3">
+              {/* Left / Top: Athlete Score Summary + PIN Slots + Errors */}
+              <div class="flex flex-col gap-2.5">
+                <div class="rounded-lg border border-[var(--border-strong)] bg-[var(--bg-recessed)] px-3.5 py-2.5 text-center sm:p-4">
+                  <div class="truncate text-xs font-semibold uppercase text-[var(--ink-muted)]">
+                    {lane.participantName} {lane.bibNumber != null ? `· #${lane.bibNumber}` : ''}
                   </div>
-                );
-              })}
-            </div>
+                  <div class="mt-0.5 truncate text-xs text-[var(--ink-secondary)]">
+                    E{heat.eventNumber} · {heat.workoutName} ({blockLabel})
+                  </div>
+                  <div class="font-tabular mt-1.5 text-2xl font-bold tracking-tight text-[var(--ink-primary)] sm:mt-2 sm:text-4xl">
+                    {summaryPreview}
+                  </div>
+                  {(draft.tiebreakText ||
+                    Number(draft.penaltyRepsText) > 0 ||
+                    Number(draft.penaltySecondsText) > 0) && (
+                    <div class="mt-1 flex flex-wrap justify-center gap-3 text-xs text-[var(--ink-secondary)]">
+                      {draft.tiebreakText && <span class="font-tabular">TB {draft.tiebreakText}</span>}
+                      {Number(draft.penaltyRepsText) > 0 && (
+                        <span class="font-tabular text-[var(--signal-danger)]">
+                          -{draft.penaltyRepsText} penalty reps
+                        </span>
+                      )}
+                      {Number(draft.penaltySecondsText) > 0 && (
+                        <span class="font-tabular text-[var(--signal-danger)]">
+                          +{draft.penaltySecondsText}s penalty
+                        </span>
+                      )}
+                    </div>
+                  )}
+                </div>
 
-            {pinError && (
-              <div
-                role="alert"
-                class="mt-3 rounded-md border border-[var(--signal-danger)] bg-[var(--signal-danger-soft)] px-3 py-2 text-center text-xs font-medium text-[var(--signal-danger)]"
-              >
-                {pinError}
+                <p class="text-center text-xs text-[var(--ink-secondary)]">
+                  {t(locale, 'athletePinSubtitle')}
+                </p>
+
+                {!isOnline && (
+                  <div class="rounded-md border border-[var(--signal-warn)] bg-[var(--signal-warn-soft)] px-3 py-1.5 text-center text-xs font-medium text-[var(--signal-warn)]">
+                    {t(locale, 'athletePinQueued')}
+                  </div>
+                )}
+
+                {/* 4-digit PIN slots */}
+                <div class="flex justify-center gap-2.5 sm:gap-3">
+                  {[0, 1, 2, 3].map((i) => {
+                    const filled = i < athletePin.length;
+                    return (
+                      <div
+                        key={i}
+                        class={`font-tabular flex h-11 w-11 items-center justify-center rounded-md border-2 text-xl font-bold sm:h-14 sm:w-13 sm:text-2xl ${
+                          filled
+                            ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--ink-primary)]'
+                            : 'border-[var(--border-strong)] bg-[var(--bg-recessed)] text-[var(--ink-muted)]'
+                        }`}
+                      >
+                        {filled ? '●' : ''}
+                      </div>
+                    );
+                  })}
+                </div>
+
+                {pinError && (
+                  <div
+                    role="alert"
+                    class="rounded-md border border-[var(--signal-danger)] bg-[var(--signal-danger-soft)] px-3 py-1.5 text-center text-xs font-medium text-[var(--signal-danger)]"
+                  >
+                    {pinError}
+                  </div>
+                )}
               </div>
-            )}
 
-            {/* Touch-friendly 0-9 Numeric Keypad */}
-            <div class="mx-auto mt-4 grid max-w-xs grid-cols-3 gap-2">
-              {['1', '2', '3', '4', '5', '6', '7', '8', '9', 'CLR', '0', '⌫'].map((key) => (
-                <button
-                  key={key}
-                  type="button"
-                  onClick={() => {
-                    setPinError(null);
-                    if (key === 'CLR') {
-                      setAthletePin('');
-                    } else if (key === '⌫') {
-                      setAthletePin((p) => p.slice(0, -1));
-                    } else if (athletePin.length < 4) {
-                      setAthletePin((p) => p + key);
-                    }
-                  }}
-                  class="pad-key font-tabular flex h-14 items-center justify-center rounded-md border border-[var(--border-strong)] bg-[var(--bg-elevated)] text-xl font-bold text-[var(--ink-primary)]"
-                >
-                  {key}
-                </button>
-              ))}
-            </div>
-          </div>
+              {/* Right / Bottom: Touch-friendly 0-9 Numeric Keypad + Confirm CTA */}
+              <div class="flex flex-col gap-2.5">
+                <div class="mx-auto grid w-full max-w-xs grid-cols-3 gap-1.5 sm:gap-2">
+                  {['1', '2', '3', '4', '5', '6', '7', '8', '9', 'CLR', '0', '⌫'].map((key) => (
+                    <button
+                      key={key}
+                      type="button"
+                      onClick={() => {
+                        setPinError(null);
+                        if (key === 'CLR') {
+                          setAthletePin('');
+                        } else if (key === '⌫') {
+                          setAthletePin((p) => p.slice(0, -1));
+                        } else {
+                          setAthletePin((p) => (p.length < 4 ? p + key : p));
+                        }
+                      }}
+                      class="pad-key font-tabular flex h-11 items-center justify-center rounded-md border border-[var(--border-strong)] bg-[var(--bg-elevated)] text-lg font-bold text-[var(--ink-primary)] sm:h-13 sm:text-xl"
+                    >
+                      {key}
+                    </button>
+                  ))}
+                </div>
 
-          <div class="mt-5 space-y-2">
-            <button
-              type="button"
-              disabled={athletePin.length !== 4 || submitting}
-              onClick={() => submitWithPin(athletePin)}
-              class="btn-tactile flex h-13 w-full items-center justify-center gap-2 rounded-md bg-[var(--signal-live)] text-base font-bold text-[var(--signal-live-ink)] disabled:opacity-45"
-            >
-              <IconCheck size={18} />
-              <span>{t(locale, 'confirmAndSubmit')}</span>
-            </button>
-            <div class="text-center text-[11px] text-[var(--ink-muted)]">
-              {t(locale, 'judgeLockNote')}
+                <div class="space-y-1.5">
+                  <button
+                    type="button"
+                    disabled={athletePin.length !== 4 || submitting}
+                    onClick={() => submitWithPin(athletePin)}
+                    class="btn-tactile flex h-12 w-full items-center justify-center gap-2 rounded-md bg-[var(--signal-live)] text-base font-bold text-[var(--signal-live-ink)] disabled:opacity-45 sm:h-13"
+                  >
+                    <IconCheck size={18} />
+                    <span>{t(locale, 'confirmAndSubmit')}</span>
+                  </button>
+                  <div class="text-center text-[11px] text-[var(--ink-muted)]">
+                    {t(locale, 'judgeLockNote')}
+                  </div>
+                </div>
+              </div>
             </div>
           </div>
         </div>

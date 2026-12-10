@@ -365,6 +365,24 @@ dialog.f2-dialog.f2-dialog-fullscreen {
   }
 }
 
+/* Short mobile landscape (e.g. 844x390): keep Athlete PIN modal side-by-side above the fold (E2E-9 / AUD-18) */
+@media (max-height: 520px) and (min-width: 560px) {
+  dialog.f2-dialog.f2-dialog-fullscreen {
+    max-width: min(760px, 100vw);
+    height: 100dvh;
+    max-height: 100dvh;
+    border-radius: 0;
+    border: none;
+  }
+
+  .f2-pin-body {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+    gap: 1rem;
+    align-items: center;
+  }
+}
+
 dialog.f2-dialog:modal {
   overscroll-behavior: contain;
 }

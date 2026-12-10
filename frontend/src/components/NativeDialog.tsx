@@ -26,6 +26,8 @@ export function NativeDialog({
   children,
 }: NativeDialogProps) {
   const ref = useRef<HTMLDialogElement>(null);
+  const openRef = useRef(open);
+  openRef.current = open;
 
   useEffect(() => {
     const el = ref.current;
@@ -53,7 +55,18 @@ export function NativeDialog({
 
     const onNativeClose = () => {
       el.returnValue = '';
-      if (open) onClose();
+      if (!openRef.current) return;
+      if (closedBy === 'none') {
+        // Chromium's rapid double-Escape intervention bypasses cancel preventDefault();
+        // re-open locked modal dialogs so underlying judge controls stay protected (AUD-18).
+        try {
+          if (!el.open) el.showModal();
+        } catch {
+          // ignore if detached
+        }
+        return;
+      }
+      onClose();
     };
 
     el.addEventListener('cancel', onCancel);
