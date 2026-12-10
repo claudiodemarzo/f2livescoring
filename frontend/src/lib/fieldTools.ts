@@ -1,3 +1,5 @@
+import type { HeatResponse } from '../types/api';
+
 export interface LaneLockConfig {
   arenaId: number;
   arenaName: string;
@@ -71,6 +73,50 @@ export function savePreferences(prefs: TerminalPreferences): void {
   } catch {
     // ignore storage failures
   }
+}
+
+export function compareHeatsChronologically(a: HeatResponse, b: HeatResponse): number {
+  const ta = a.scheduledStartTime ? Date.parse(a.scheduledStartTime) : Number.NaN;
+  const tb = b.scheduledStartTime ? Date.parse(b.scheduledStartTime) : Number.NaN;
+  const hasTa = !Number.isNaN(ta);
+  const hasTb = !Number.isNaN(tb);
+  if (hasTa && hasTb && ta !== tb) return ta - tb;
+  if (hasTa !== hasTb) return hasTa ? -1 : 1;
+  if (a.eventNumber !== b.eventNumber) return a.eventNumber - b.eventNumber;
+  if (a.heatNumber !== b.heatNumber) return a.heatNumber - b.heatNumber;
+  return a.id - b.id;
+}
+
+/**
+ * Picks the next chronological uncompleted heat on the locked Arena+Lane station,
+ * working cleanly across workout boundaries where heatNumber resets to 1 (AUD-17).
+ */
+export function findNextLockedHeat(
+  heats: HeatResponse[],
+  activeHeat: HeatResponse | null,
+  laneLock: LaneLockConfig | null
+): { heatId: number; heatNumber: number; laneNumber: number } | null {
+  if (!laneLock || !activeHeat) return null;
+  if (activeHeat.arenaId !== laneLock.arenaId) return null;
+
+  const eligible = heats
+    .filter(
+      (h) =>
+        h.id !== activeHeat.id &&
+        h.arenaId === laneLock.arenaId &&
+        h.timer.status !== 'COMPLETED' &&
+        h.lanes.some((l) => l.laneNumber === laneLock.laneNumber && l.participantId != null)
+    )
+    .sort(compareHeatsChronologically);
+
+  const next = eligible.find((h) => compareHeatsChronologically(h, activeHeat) > 0) ?? null;
+  return next
+    ? {
+        heatId: next.id,
+        heatNumber: next.heatNumber,
+        laneNumber: laneLock.laneNumber,
+      }
+    : null;
 }
 
 /* Haptic patterns */

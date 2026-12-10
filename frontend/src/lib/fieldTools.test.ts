@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { loadPreferences, ScreenWakeLockController } from './fieldTools';
+import { findNextLockedHeat, loadPreferences, ScreenWakeLockController } from './fieldTools';
+import type { HeatResponse } from '../types/api';
 
 function createMemoryStorage(): Storage {
   const store = new Map<string, string>();
@@ -81,5 +82,55 @@ describe('fieldTools (AUD-22)', () => {
     const enabled = await enablePromise;
     expect(enabled).toBe(false);
     expect(release).toHaveBeenCalledTimes(1);
+  });
+
+  it('picks next chronological heat across workout boundaries where heatNumber resets to 1 (AUD-17)', () => {
+    const mkHeat = (
+      id: number,
+      arenaId: number,
+      eventNumber: number,
+      heatNumber: number,
+      scheduledStartTime: string,
+      status: 'SCHEDULED' | 'RUNNING' | 'COMPLETED' = 'SCHEDULED'
+    ): HeatResponse =>
+      ({
+        id,
+        workoutId: eventNumber * 10,
+        eventNumber,
+        workoutName: `Event ${eventNumber}`,
+        divisionId: 1,
+        divisionName: 'RX',
+        arenaId,
+        arenaName: `Arena ${arenaId}`,
+        heatNumber,
+        name: `Heat ${heatNumber}`,
+        scheduledStartTime,
+        durationMinutes: 15,
+        timer: {
+          status,
+          countdownSeconds: 10,
+          timerStartedAt: null,
+          timerPausedAt: null,
+          accumulatedPausedMillis: 0,
+          timerStoppedAt: null,
+          elapsedMillis: 0,
+          serverTime: scheduledStartTime,
+        },
+        lanes: [{ id: id * 10, laneNumber: 1, participantId: 100 + id }],
+      }) as HeatResponse;
+
+    const e1h3 = mkHeat(3, 1, 1, 3, '2026-12-09T09:40:00', 'RUNNING');
+    const e2h2 = mkHeat(5, 1, 2, 2, '2026-12-09T10:50:00');
+    const e2h1 = mkHeat(4, 1, 2, 1, '2026-12-09T10:30:00');
+    const otherArena = mkHeat(6, 2, 2, 1, '2026-12-09T10:00:00');
+
+    const lock = { arenaId: 1, arenaName: 'Arena 1', laneNumber: 1 };
+
+    // Out-of-order heats list: Event 1 Heat 3 -> must pick Event 2 Heat 1 (10:30), NOT skip it!
+    const next = findNextLockedHeat([e2h2, otherArena, e1h3, e2h1], e1h3, lock);
+    expect(next).toEqual({ heatId: 4, heatNumber: 1, laneNumber: 1 });
+
+    // Viewing a different arena than the locked station returns null
+    expect(findNextLockedHeat([e2h2, otherArena, e1h3, e2h1], otherArena, lock)).toBeNull();
   });
 });

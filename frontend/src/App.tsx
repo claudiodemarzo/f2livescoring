@@ -3,7 +3,13 @@ import { JudgeNotesDrawer, SettingsDrawer, SyncQueueDrawer } from './components/
 import { NativeDialog } from './components/NativeDialog';
 import { TopBar } from './components/TopBar';
 import { ApiError, F2ApiClient } from './lib/api';
-import { loadPreferences, savePreferences, type LaneLockConfig, type TerminalPreferences } from './lib/fieldTools';
+import {
+  findNextLockedHeat,
+  loadPreferences,
+  savePreferences,
+  type LaneLockConfig,
+  type TerminalPreferences,
+} from './lib/fieldTools';
 import { detectInitialLocale, saveLocale, t, type Locale } from './lib/i18n';
 import { kvDelete, kvGet, kvSet } from './lib/idb';
 import { clearSession, loadSession, saveSession, type SessionConfig } from './lib/session';
@@ -730,28 +736,11 @@ export function App() {
     return localCursors[key] ?? laneToCursor(activeLane);
   }, [activeHeat, activeLane, localCursors]);
 
-  // Compute next heat on the same lane when Lane Lock is enabled
-  const nextLockedHeat = useMemo(() => {
-    if (!prefs.laneLock || !activeHeat) return null;
-    const upcoming = heats.filter(
-      (h) =>
-        h.id !== activeHeat.id &&
-        h.arenaId === prefs.laneLock!.arenaId &&
-        h.timer.status !== 'COMPLETED' &&
-        h.heatNumber >= activeHeat.heatNumber &&
-        h.lanes.some(
-          (l) => l.laneNumber === prefs.laneLock!.laneNumber && l.participantId != null
-        )
-    );
-    const next = upcoming[0];
-    return next
-      ? {
-          heatId: next.id,
-          heatNumber: next.heatNumber,
-          laneNumber: prefs.laneLock.laneNumber,
-        }
-      : null;
-  }, [activeHeat, heats, prefs.laneLock]);
+  // Compute next heat on the same lane when Lane Lock is enabled (AUD-17)
+  const nextLockedHeat = useMemo(
+    () => findNextLockedHeat(heats, activeHeat, prefs.laneLock),
+    [activeHeat, heats, prefs.laneLock]
+  );
 
   const activeBlockCursors: Record<number, LaneLiveCursor> = useMemo(() => {
     if (!activeHeat || !activeLane) return {};

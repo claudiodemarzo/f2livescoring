@@ -1,5 +1,5 @@
 import { useMemo, useState } from 'preact/hooks';
-import type { LaneLockConfig } from '../lib/fieldTools';
+import { compareHeatsChronologically, type LaneLockConfig } from '../lib/fieldTools';
 import { t, type Locale } from '../lib/i18n';
 import type { SessionConfig } from '../lib/session';
 import type { ArenaResponse, HeatLaneResponse, HeatResponse, HeatStatus } from '../types/api';
@@ -109,12 +109,14 @@ export function HeatsView({
   // Next active or upcoming heat for locked station
   const lockedStationNext = useMemo(() => {
     if (!laneLock) return null;
-    const candidates = heats.filter(
-      (h) =>
-        h.arenaId === laneLock.arenaId &&
-        h.timer.status !== 'COMPLETED' &&
-        h.lanes.some((l) => l.laneNumber === laneLock.laneNumber && l.participantId != null)
-    );
+    const candidates = heats
+      .filter(
+        (h) =>
+          h.arenaId === laneLock.arenaId &&
+          h.timer.status !== 'COMPLETED' &&
+          h.lanes.some((l) => l.laneNumber === laneLock.laneNumber && l.participantId != null)
+      )
+      .sort(compareHeatsChronologically);
     // Prioritize active heats first
     const active = candidates.find((h) =>
       ['RUNNING', 'COUNTDOWN', 'PAUSED', 'WARMUP'].includes(h.timer.status)
