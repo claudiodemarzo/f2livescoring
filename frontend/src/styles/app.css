@@ -23,7 +23,7 @@
   --elevated-light: #FAF9F6;
   --ink-primary-light: #111317;
   --ink-secondary-light: #4A505C;
-  --ink-muted-light: #656C78;
+  --ink-muted-light: #555C68;
   --border-hairline-light: #D4D1C7;
   --border-strong-light: #B3AEA0;
 
@@ -33,14 +33,14 @@
   --elevated-dark: #1E232C;
   --ink-primary-dark: #F3F4F6;
   --ink-secondary-dark: #A5AEBC;
-  --ink-muted-dark: #7B8494;
+  --ink-muted-dark: #8E98A8;
   --border-hairline-dark: #252B36;
   --border-strong-dark: #384152;
 
   /* Brand & signal raw tokens */
-  --brand-light: #D94316;
+  --brand-light: #C6380F;
   --brand-ink-light: #FFFFFF;
-  --brand-soft-light: #FCEAE4;
+  --brand-soft-light: #FEF2EE;
 
   --brand-dark: #FF5B2E;
   --brand-ink-dark: #0D0F12;
@@ -66,8 +66,8 @@
   --danger-ink-light: #FFFFFF;
   --danger-soft-light: #FDE8EA;
 
-  --danger-dark: #F04452;
-  --danger-ink-dark: #FFFFFF;
+  --danger-dark: #F45B67;
+  --danger-ink-dark: #0D0F12;
   --danger-soft-dark: #361217;
 
   --info-light: #1D4ED8;

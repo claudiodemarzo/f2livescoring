@@ -140,35 +140,47 @@ export function computeValidatedBrandTokens(hex: string | null | undefined): Val
   const minC = Math.min(parsed.r, parsed.g, parsed.b);
   if (maxC - minC < 28) return null;
 
-  // Light mode button color: darken slightly if needed for >= 3.2:1 against white surface & >= 4.5:1 with text
+  // Light mode accent: darken if needed so accent hits >= 4.5:1 against white surface,
+  // soft tint background, and button label ink (WCAG AA — AUD-23.3)
   let lightColor = parsed;
-  for (let step = 0; step < 12; step++) {
+  for (let step = 0; step < 28; step++) {
+    const candidateSoft = mixRgb(lightColor, WHITE, 0.9);
     const surfaceRatio = contrastRatio(lightColor, LIGHT_SURFACE);
+    const softRatio = contrastRatio(lightColor, candidateSoft);
     const whiteInkRatio = contrastRatio(lightColor, WHITE);
     const darkInkRatio = contrastRatio(lightColor, DARK_INK);
-    if (surfaceRatio >= 3.2 && Math.max(whiteInkRatio, darkInkRatio) >= 4.5) break;
-    lightColor = mixRgb(lightColor, DARK_INK, 0.14);
+    if (surfaceRatio >= 4.5 && softRatio >= 4.5 && Math.max(whiteInkRatio, darkInkRatio) >= 4.5) {
+      break;
+    }
+    lightColor = mixRgb(lightColor, DARK_INK, 0.12);
   }
+  const lightSoftRgb = mixRgb(lightColor, WHITE, 0.9);
   const lightInk = contrastRatio(lightColor, WHITE) >= contrastRatio(lightColor, DARK_INK) ? '#FFFFFF' : '#0D0F12';
 
-  // Dark mode button color: lift slightly if too dark against Arena Graphite
+  // Dark mode accent: lift if needed so accent hits >= 4.5:1 against Arena Graphite surface,
+  // soft tint background, and button label ink (WCAG AA — AUD-23.3)
   let darkColor = parsed;
-  for (let step = 0; step < 12; step++) {
+  for (let step = 0; step < 28; step++) {
+    const candidateSoft = mixRgb(darkColor, DARK_SURFACE, 0.82);
     const surfaceRatio = contrastRatio(darkColor, DARK_SURFACE);
+    const softRatio = contrastRatio(darkColor, candidateSoft);
     const whiteInkRatio = contrastRatio(darkColor, WHITE);
     const darkInkRatio = contrastRatio(darkColor, DARK_INK);
-    if (surfaceRatio >= 3.5 && Math.max(whiteInkRatio, darkInkRatio) >= 4.5) break;
-    darkColor = mixRgb(darkColor, WHITE, 0.14);
+    if (surfaceRatio >= 4.5 && softRatio >= 4.5 && Math.max(whiteInkRatio, darkInkRatio) >= 4.5) {
+      break;
+    }
+    darkColor = mixRgb(darkColor, WHITE, 0.12);
   }
+  const darkSoftRgb = mixRgb(darkColor, DARK_SURFACE, 0.82);
   const darkInk = contrastRatio(darkColor, DARK_INK) >= contrastRatio(darkColor, WHITE) ? '#0D0F12' : '#FFFFFF';
 
   return {
     lightAccent: rgbToHex(lightColor),
     lightInk,
-    lightSoft: rgbToHex(mixRgb(lightColor, WHITE, 0.86)),
+    lightSoft: rgbToHex(lightSoftRgb),
     darkAccent: rgbToHex(darkColor),
     darkInk,
-    darkSoft: rgbToHex(mixRgb(darkColor, DARK_SURFACE, 0.78)),
+    darkSoft: rgbToHex(darkSoftRgb),
   };
 }
 
