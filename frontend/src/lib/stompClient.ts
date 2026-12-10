@@ -13,6 +13,7 @@ export interface StompManagerCallbacks {
   onStatusChange: (state: WsConnectionState) => void;
   onHeatUpdate: (heat: HeatResponse) => void;
   onJudgeNote: (note: JudgeNoteResponse) => void;
+  onAuthError?: (message: string) => void;
 }
 
 export function buildWsUrl(serverUrl: string): string {
@@ -41,6 +42,10 @@ export class F2StompManager {
     return this.state === 'connected' && Boolean(this.client?.connected);
   }
 
+  get isActive(): boolean {
+    return this.state === 'connected' || this.state === 'connecting';
+  }
+
   connect(serverUrl: string, apiKey: string, judgeCode: string): void {
     this.disconnect();
     this.setState('connecting');
@@ -56,6 +61,7 @@ export class F2StompManager {
       heartbeatIncoming: 10000,
       heartbeatOutgoing: 10000,
       onConnect: () => {
+        if (this.client !== client) return;
         this.setState('connected');
         this.subscribeNotes();
         if (this.activeHeatId != null) {
@@ -63,13 +69,26 @@ export class F2StompManager {
         }
       },
       onDisconnect: () => {
+        if (this.client !== client) return;
+        this.heatSub = null;
+        this.notesSub = null;
         this.setState('disconnected');
       },
       onWebSocketClose: () => {
+        if (this.client !== client) return;
+        this.heatSub = null;
+        this.notesSub = null;
         this.setState(client.active ? 'connecting' : 'disconnected');
       },
-      onStompError: () => {
+      onStompError: (frame) => {
+        if (this.client !== client) return;
+        const msg = frame.headers?.message || frame.body || 'STOMP authorization error';
+        this.heatSub = null;
+        this.notesSub = null;
+        this.client = null;
+        client.deactivate();
         this.setState('disconnected');
+        this.callbacks.onAuthError?.(msg);
       },
     });
 
@@ -78,20 +97,21 @@ export class F2StompManager {
   }
 
   disconnect(): void {
-    this.heatSub?.unsubscribe();
+    this.safeUnsubscribe(this.heatSub);
     this.heatSub = null;
-    this.notesSub?.unsubscribe();
+    this.safeUnsubscribe(this.notesSub);
     this.notesSub = null;
-    if (this.client) {
-      this.client.deactivate();
-      this.client = null;
+    const old = this.client;
+    this.client = null;
+    if (old) {
+      old.deactivate();
     }
     this.setState('disconnected');
   }
 
   watchHeat(heatId: number | null): void {
     if (this.activeHeatId === heatId && this.heatSub) return;
-    this.heatSub?.unsubscribe();
+    this.safeUnsubscribe(this.heatSub);
     this.heatSub = null;
     this.activeHeatId = heatId;
     if (heatId != null && this.client?.connected) {
@@ -138,9 +158,18 @@ export class F2StompManager {
     }
   }
 
+  private safeUnsubscribe(sub: StompSubscription | null): void {
+    if (!sub) return;
+    try {
+      sub.unsubscribe();
+    } catch {
+      // ignore if transport already closed
+    }
+  }
+
   private subscribeHeat(heatId: number): void {
     if (!this.client?.connected) return;
-    this.heatSub?.unsubscribe();
+    this.safeUnsubscribe(this.heatSub);
     this.heatSub = this.client.subscribe(`/topic/heats/${heatId}`, (frame) => {
       try {
         const parsed = JSON.parse(frame.body) as HeatResponse;
@@ -153,7 +182,7 @@ export class F2StompManager {
 
   private subscribeNotes(): void {
     if (!this.client?.connected) return;
-    this.notesSub?.unsubscribe();
+    this.safeUnsubscribe(this.notesSub);
     this.notesSub = this.client.subscribe('/topic/judge-notes', (frame) => {
       try {
         const parsed = JSON.parse(frame.body) as JudgeNoteResponse;

@@ -548,7 +548,7 @@ export function App() {
   // Reconnect & flush when browser regains network
   useEffect(() => {
     if (!session || !isBrowserOnline) return;
-    if (stompRef.current && !stompRef.current.isConnected) {
+    if (stompRef.current && !stompRef.current.isActive) {
       stompRef.current.connect(session.serverUrl, session.apiKey, session.judgeCode);
     }
     runOutboxFlush();
