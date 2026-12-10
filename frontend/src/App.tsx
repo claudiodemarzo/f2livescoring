@@ -157,6 +157,7 @@ export function App() {
   clockOffsetMsRef.current = clockOffsetMs;
   const promotingFallbackHeatsRef = useRef<Set<number>>(new Set());
   const deferredPromotionTimersRef = useRef<Record<number, number>>({});
+  const latestHeatByIdRef = useRef<Record<number, HeatResponse>>({});
 
   // Network, WS, outbox & receipts
   const [isBrowserOnline, setIsBrowserOnline] = useState(() =>
@@ -298,7 +299,12 @@ export function App() {
       }
       if (bundle.arenas.length) setArenas((cur) => (cur.length > 0 ? cur : bundle.arenas));
       if (bundle.workouts.length) setWorkouts((cur) => (cur.length > 0 ? cur : bundle.workouts));
-      if (bundle.heats.length) setHeats((cur) => (cur.length > 0 ? cur : bundle.heats));
+      if (bundle.heats.length) {
+        for (const h of bundle.heats) {
+          if (!latestHeatByIdRef.current[h.id]) latestHeatByIdRef.current[h.id] = h;
+        }
+        setHeats((cur) => (cur.length > 0 ? cur : bundle.heats));
+      }
       if (bundle.judges.length) setJudges((cur) => (cur.length > 0 ? cur : bundle.judges));
       if (bundle.judgeNotes.length) {
         for (const n of bundle.judgeNotes) seenNoteIdsRef.current.add(n.id);
@@ -313,34 +319,64 @@ export function App() {
     });
   }, []);
 
+  const clearDeferredPromotionTimer = useCallback((heatId: number) => {
+    const id = deferredPromotionTimersRef.current[heatId];
+    if (id != null) {
+      window.clearTimeout(id);
+      delete deferredPromotionTimersRef.current[heatId];
+    }
+  }, []);
+
+  const clearAllDeferredPromotionTimers = useCallback(() => {
+    for (const id of Object.values(deferredPromotionTimersRef.current)) {
+      window.clearTimeout(id);
+    }
+    deferredPromotionTimersRef.current = {};
+  }, []);
+
   // Cleanup any deferred countdown-finish promotion timers on unmount
   useEffect(() => {
     return () => {
-      for (const id of Object.values(deferredPromotionTimersRef.current)) {
-        window.clearTimeout(id);
-      }
-      deferredPromotionTimersRef.current = {};
+      clearAllDeferredPromotionTimers();
     };
-  }, []);
+  }, [clearAllDeferredPromotionTimers]);
 
   const promoteFallbackProgressForHeat = useCallback(
     async (incoming: HeatResponse, options?: { skipAutoFlush?: boolean }) => {
+      const reqGen = sessionGenRef.current;
       const serverStarted =
         incoming.timer.status !== 'SCHEDULED' && incoming.timer.status !== 'WARMUP';
-      if (!serverStarted) return;
+      if (!serverStarted) {
+        // Heat was reset back to SCHEDULED/WARMUP: cancel any pending countdown timer (AUD3-1)
+        clearDeferredPromotionTimer(incoming.id);
+        return;
+      }
+      if (incoming.timer.status === 'PAUSED') {
+        clearDeferredPromotionTimer(incoming.id);
+      }
       if (promotingFallbackHeatsRef.current.has(incoming.id)) return;
 
       promotingFallbackHeatsRef.current.add(incoming.id);
       try {
         const persistedFallbacks = await loadLocalFallbackTimers();
+        if (sessionGenRef.current !== reqGen) return;
         const hadFallback = Boolean(
           localFallbackTimersRef.current[incoming.id] || persistedFallbacks[incoming.id]
         );
-        if (!hadFallback) return;
+        if (!hadFallback) {
+          clearDeferredPromotionTimer(incoming.id);
+          return;
+        }
 
         const candidates = await loadFallbackPromotionCandidates(incoming, localCursorsRef.current);
+        if (sessionGenRef.current !== reqGen) return;
+        const currentHeat = latestHeatByIdRef.current[incoming.id] ?? incoming;
+        if (currentHeat.timer.status === 'SCHEDULED' || currentHeat.timer.status === 'WARMUP') {
+          clearDeferredPromotionTimer(incoming.id);
+          return;
+        }
         const canSyncLive = ['COUNTDOWN', 'RUNNING', 'PAUSED', 'FINISHED'].includes(
-          incoming.timer.status
+          currentHeat.timer.status
         );
 
         if (candidates.length > 0) {
@@ -357,20 +393,22 @@ export function App() {
 
         if (canSyncLive && candidates.length > 0) {
           const countdownCheck = isCountdownBlockingFinish(
-            incoming.timer,
+            currentHeat.timer,
             Date.now(),
             clockOffsetMsRef.current,
             candidates.map((c) => c.cursor)
           );
           if (countdownCheck.blocked) {
-            // Defer promotion until server countdown reaches 00:00 so backend doesn't reject FINISHED with HTTP 400 (AUD2-1)
-            if (incoming.timer.status === 'COUNTDOWN') {
-              if (deferredPromotionTimersRef.current[incoming.id]) {
-                window.clearTimeout(deferredPromotionTimersRef.current[incoming.id]);
-              }
-              deferredPromotionTimersRef.current[incoming.id] = window.setTimeout(() => {
-                delete deferredPromotionTimersRef.current[incoming.id];
-                promoteFallbackProgressForHeat(incoming);
+            // Defer promotion until server countdown reaches 00:00 so backend doesn't reject FINISHED with HTTP 400 (AUD2-1, AUD3-1)
+            clearDeferredPromotionTimer(incoming.id);
+            if (currentHeat.timer.status === 'COUNTDOWN') {
+              const targetHeatId = incoming.id;
+              deferredPromotionTimersRef.current[targetHeatId] = window.setTimeout(() => {
+                delete deferredPromotionTimersRef.current[targetHeatId];
+                if (sessionGenRef.current !== reqGen) return;
+                const latest = latestHeatByIdRef.current[targetHeatId];
+                if (!latest) return;
+                promoteFallbackProgressForHeat(latest);
               }, countdownCheck.retryDelayMs);
             }
             return;
@@ -398,21 +436,21 @@ export function App() {
               )
             )
           );
+          if (sessionGenRef.current !== reqGen) return;
           // Synchronize outboxRef BEFORE clearing localFallbackTimers so no STOMP frame can wipe localCursors (AUD2-1)
           const updatedQueue = await listOutbox();
+          if (sessionGenRef.current !== reqGen) return;
           outboxRef.current = updatedQueue;
           setOutbox(updatedQueue);
         }
 
-        if (deferredPromotionTimersRef.current[incoming.id]) {
-          window.clearTimeout(deferredPromotionTimersRef.current[incoming.id]);
-          delete deferredPromotionTimersRef.current[incoming.id];
-        }
+        clearDeferredPromotionTimer(incoming.id);
 
         const nextFallbacks = { ...persistedFallbacks, ...localFallbackTimersRef.current };
         delete nextFallbacks[incoming.id];
         localFallbackTimersRef.current = nextFallbacks;
         await saveLocalFallbackTimers(nextFallbacks);
+        if (sessionGenRef.current !== reqGen) return;
         setLocalFallbackTimers(nextFallbacks);
 
         if (canSyncLive && candidates.length > 0 && !options?.skipAutoFlush) {
@@ -424,7 +462,7 @@ export function App() {
         promotingFallbackHeatsRef.current.delete(incoming.id);
       }
     },
-    []
+    [clearDeferredPromotionTimer]
   );
 
   const purgeResetHeatsState = useCallback(async (candidates: HeatResponse[]) => {
@@ -470,6 +508,7 @@ export function App() {
 
     const outboxKeysToDrop: string[] = [];
     for (const h of toReset) {
+      clearDeferredPromotionTimer(h.id);
       for (const l of h.lanes) {
         const key = `${h.id}:${l.laneNumber}`;
         kvDelete(`laneDraft:${key}`).catch(() => {});
@@ -486,16 +525,18 @@ export function App() {
       outboxRef.current = refreshed;
       setOutbox(refreshed);
     }
-  }, []);
+  }, [clearDeferredPromotionTimer]);
 
   const mergeHeatFromServer = useCallback(
     (incoming: HeatResponse) => {
       const nextOffset = computeClockOffsetMs(incoming.timer.serverTime, Date.now());
       clockOffsetMsRef.current = nextOffset;
       setClockOffsetMs(nextOffset);
+      latestHeatByIdRef.current[incoming.id] = incoming;
       setHeats((prev) => {
         const prevHeat = prev.find((h) => h.id === incoming.id);
         const merged = mergeHeatPreservingJudgeCodes(prevHeat, incoming, judgesRef.current);
+        latestHeatByIdRef.current[incoming.id] = merged;
         return prevHeat ? prev.map((h) => (h.id === incoming.id ? merged : h)) : [...prev, merged];
       });
 
@@ -572,6 +613,9 @@ export function App() {
         setWorkouts(workoutsRes.value);
       }
       if (heatsRes.status === 'fulfilled') {
+        for (const h of heatsRes.value) {
+          latestHeatByIdRef.current[h.id] = h;
+        }
         patch.heats = heatsRes.value;
         setHeats(heatsRes.value);
         if (heatsRes.value[0]?.timer?.serverTime) {
@@ -1381,6 +1425,8 @@ export function App() {
         onInstallPwa={handleInstallPwa}
         onDisconnect={() => {
           clearSession();
+          clearAllDeferredPromotionTimers();
+          latestHeatByIdRef.current = {};
           sessionGenRef.current += 1;
           setSessionGen((g) => g + 1);
           setSession(null);

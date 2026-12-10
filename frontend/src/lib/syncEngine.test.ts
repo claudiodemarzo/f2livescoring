@@ -467,6 +467,19 @@ describe('syncEngine', () => {
       candidates.map((c) => c.cursor)
     );
     expect(afterGo.blocked).toBe(false);
+
+    // PAUSED while still in countdown also stays blocked (AUD3-1)
+    const pausedInCountdown = isCountdownBlockingFinish(
+      {
+        ...(heat as { timer: Record<string, unknown> }).timer,
+        status: 'PAUSED',
+        timerPausedAt: new Date(startMs + 5000).toISOString(),
+      } as never,
+      startMs + 25_000,
+      0,
+      candidates.map((c) => c.cursor)
+    );
+    expect(pausedInCountdown.blocked).toBe(true);
   });
 
   it('does not overwrite local receipt as SYNCED if a newer score superseded the in-flight flush (AUD2-9)', async () => {
