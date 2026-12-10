@@ -20,6 +20,7 @@ import {
   persistHeatInCachedBundle,
   saveCachedBundle,
   saveLocalFallbackTimers,
+  shouldPreserveLocalFallbackCursor,
   updateQueuedScorePinAndRetry,
 } from './syncEngine';
 
@@ -675,5 +676,65 @@ describe('syncEngine', () => {
         baseLane
       )
     ).toBe(true);
+  });
+
+  it('preserves recovered offline fallback progress when server heat is already COMPLETED (AUD4-1)', () => {
+    const zeroedServerLane = {
+      liveStatus: 'ACTIVE' as const,
+      currentBlockIndex: 0,
+      currentRound: 1,
+      currentMovementIndex: 0,
+      currentReps: 0,
+      noRepCount: 0,
+      currentWeight: null,
+      lastTiebreakSeconds: null,
+      finishTimeSeconds: null,
+    };
+    const recoveredOfflineFallback = {
+      ...zeroedServerLane,
+      liveStatus: 'FINISHED' as const,
+      currentReps: 15,
+      finishTimeSeconds: 92.4,
+    };
+
+    // Once promoteFallbackProgressForHeat clears localFallbackTimers[id] (hadFallback === false),
+    // a COMPLETED heat with a zeroed server lane MUST still preserve the recovered offline progress
+    expect(hasUnsyncedLocalFallbackProgress(recoveredOfflineFallback, zeroedServerLane)).toBe(true);
+    expect(
+      shouldPreserveLocalFallbackCursor(
+        'COMPLETED',
+        false,
+        recoveredOfflineFallback,
+        zeroedServerLane
+      )
+    ).toBe(true);
+
+    // If server lane already has non-zero progress (e.g. another judge recorded reps), do NOT overwrite server
+    const serverWithProgress = { ...zeroedServerLane, currentReps: 20 };
+    expect(hasUnsyncedLocalFallbackProgress(recoveredOfflineFallback, serverWithProgress)).toBe(false);
+    expect(
+      shouldPreserveLocalFallbackCursor(
+        'COMPLETED',
+        false,
+        recoveredOfflineFallback,
+        serverWithProgress
+      )
+    ).toBe(false);
+
+    // Non-COMPLETED RUNNING heat without active fallback timer allows normal server reconciliation
+    expect(
+      shouldPreserveLocalFallbackCursor(
+        'RUNNING',
+        false,
+        recoveredOfflineFallback,
+        zeroedServerLane
+      )
+    ).toBe(false);
+
+    // Zeroed local cursor is never preserved
+    expect(hasUnsyncedLocalFallbackProgress(zeroedServerLane, zeroedServerLane)).toBe(false);
+    expect(
+      shouldPreserveLocalFallbackCursor('COMPLETED', false, zeroedServerLane, zeroedServerLane)
+    ).toBe(false);
   });
 });

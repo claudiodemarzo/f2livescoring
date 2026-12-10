@@ -33,6 +33,7 @@ import {
   persistHeatInCachedBundle,
   removeOutboxItem,
   saveLocalFallbackTimers,
+  shouldPreserveLocalFallbackCursor,
   updateQueuedScorePinAndRetry,
   type CachedEventBundle,
   type LocalReceiptRecord,
@@ -614,11 +615,12 @@ export function App() {
           const key = `${incoming.id}:${l.laneNumber}`;
           const hasQueued = outboxRef.current.some((i) => i.key === `live:${key}`);
           const recentTap = now - (lastLocalTapAtRef.current[key] ?? 0) < 900;
-          const preserveFallback =
-            hadFallback &&
-            (incoming.timer.status === 'SCHEDULED' ||
-              incoming.timer.status === 'WARMUP' ||
-              hasUnsyncedLocalFallbackProgress(prev[key], l));
+          const preserveFallback = shouldPreserveLocalFallbackCursor(
+            incoming.timer.status,
+            hadFallback,
+            prev[key],
+            l
+          );
           if (preserveFallback) continue;
           if (isReset || (!hasQueued && !recentTap)) {
             next[key] = isReset
@@ -711,9 +713,12 @@ export function App() {
               if (!next[key]) continue;
               const hasQueued = outboxRef.current.some((i) => i.key === `live:${key}`);
               const recentTap = now - (lastLocalTapAtRef.current[key] ?? 0) < 900;
-              const preserveFallback =
-                hadFallback &&
-                (h.timer.status === 'WARMUP' || hasUnsyncedLocalFallbackProgress(prev[key], l));
+              const preserveFallback = shouldPreserveLocalFallbackCursor(
+                h.timer.status,
+                hadFallback,
+                prev[key],
+                l
+              );
               if (hasQueued || recentTap || preserveFallback) continue;
               next[key] = reconcileServerLaneCursor(
                 l,
@@ -1034,6 +1039,12 @@ export function App() {
     }
   }, [activeHeatId, api, effectiveOnline, mergeHeatFromServer]);
 
+  const activeHeat = useMemo(
+    () => (activeHeatId != null ? heats.find((h) => h.id === activeHeatId) ?? null : null),
+    [activeHeatId, heats]
+  );
+  const activeHeatStatus = activeHeat?.timer.status ?? null;
+
   // Hydrate persisted lane draft when opening a lane
   const activeLaneKey =
     route.name === 'lane' || route.name === 'scorecard'
@@ -1051,7 +1062,7 @@ export function App() {
       kvGet<Record<number, LaneLiveCursor>>(`laneBlocks:${activeLaneKey}`),
       listOutbox(),
       loadLocalFallbackTimers(),
-      effectiveOnlineRef.current ? Promise.resolve(null) : loadCachedBundle(),
+      latestHeatByIdRef.current[activeHeatId] ? Promise.resolve(null) : loadCachedBundle(),
     ]).then(([draft, blockDrafts, queued, savedFallbacks, cachedBundle]) => {
       if (cancelled) return;
       if (blockDrafts && Object.keys(blockDrafts).length > 0) {
@@ -1072,30 +1083,36 @@ export function App() {
         savedFallbacks[activeHeatId] || localFallbackTimersRef.current[activeHeatId]
       );
       let offlineAheadDraft = false;
-      if (!effectiveOnlineRef.current && !hasQueued && !hasFallback) {
+      let completedFallbackDraft = false;
+      if (!hasQueued && !hasFallback) {
         const cachedHeat =
           latestHeatByIdRef.current[activeHeatId] ??
           cachedBundle?.heats.find((h) => h.id === activeHeatId);
         const cachedLane = cachedHeat?.lanes.find((l) => l.laneNumber === activeLaneNumber);
-        if (
-          cachedHeat &&
-          cachedHeat.timer.status !== 'SCHEDULED' &&
-          cachedLane &&
-          isDraftAheadOfCachedLane(draft, cachedLane)
-        ) {
-          offlineAheadDraft = true;
+        if (cachedHeat && cachedLane) {
+          if (
+            cachedHeat.timer.status === 'COMPLETED' &&
+            hasUnsyncedLocalFallbackProgress(draft, cachedLane)
+          ) {
+            completedFallbackDraft = true;
+          } else if (
+            !effectiveOnlineRef.current &&
+            cachedHeat.timer.status !== 'SCHEDULED' &&
+            isDraftAheadOfCachedLane(draft, cachedLane)
+          ) {
+            offlineAheadDraft = true;
+          }
         }
       }
-      if (hasQueued || hasFallback || offlineAheadDraft) {
+      if (hasQueued || hasFallback || offlineAheadDraft || completedFallbackDraft) {
         setLocalCursors((prev) => {
           const existing = prev[activeLaneKey];
-          if (
-            !hasQueued &&
-            !hasFallback &&
-            existing &&
-            !isDraftAheadOfCachedLane(draft, existing)
-          ) {
-            return prev;
+          if (!hasQueued && !hasFallback && existing) {
+            if (completedFallbackDraft) {
+              if (!hasUnsyncedLocalFallbackProgress(draft, existing)) return prev;
+            } else if (!isDraftAheadOfCachedLane(draft, existing)) {
+              return prev;
+            }
           }
           const next = { ...prev, [activeLaneKey]: draft };
           localCursorsRef.current = next;
@@ -1106,12 +1123,7 @@ export function App() {
     return () => {
       cancelled = true;
     };
-  }, [activeLaneKey, activeHeatId, activeLaneNumber, effectiveOnline]);
-
-  const activeHeat = useMemo(
-    () => (activeHeatId != null ? heats.find((h) => h.id === activeHeatId) ?? null : null),
-    [activeHeatId, heats]
-  );
+  }, [activeLaneKey, activeHeatId, activeLaneNumber, effectiveOnline, activeHeatStatus]);
 
   const activeWorkout = useMemo(
     () => (activeHeat ? workouts.find((w) => w.id === activeHeat.workoutId) ?? null : null),

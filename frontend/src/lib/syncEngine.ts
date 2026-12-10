@@ -215,7 +215,7 @@ export async function saveLocalFallbackTimers(
  */
 export function hasUnsyncedLocalFallbackProgress(
   local: LaneLiveCursor | undefined,
-  serverLane: HeatLaneResponse
+  serverLane: LaneLiveCursor
 ): boolean {
   if (!local) return false;
   const localHasWork =
@@ -235,6 +235,27 @@ export function hasUnsyncedLocalFallbackProgress(
     serverLane.lastTiebreakSeconds == null &&
     (serverLane.liveStatus === 'WAITING' || serverLane.liveStatus === 'ACTIVE')
   );
+}
+
+/**
+ * Returns true when an incoming server lane snapshot must not overwrite localCursors[key]:
+ * - Active local fallback timer on a pre-start heat (SCHEDULED/WARMUP) or with unsynced local work
+ * - Already COMPLETED server heat whose lane is still zeroed while local holds unsynced fallback work (AUD4-1)
+ */
+export function shouldPreserveLocalFallbackCursor(
+  heatStatus: HeatResponse['timer']['status'],
+  hadFallback: boolean,
+  local: LaneLiveCursor | undefined,
+  serverLane: LaneLiveCursor
+): boolean {
+  if (hadFallback) {
+    if (heatStatus === 'SCHEDULED' || heatStatus === 'WARMUP') return true;
+    if (hasUnsyncedLocalFallbackProgress(local, serverLane)) return true;
+  }
+  if (heatStatus === 'COMPLETED' && hasUnsyncedLocalFallbackProgress(local, serverLane)) {
+    return true;
+  }
+  return false;
 }
 
 const TERMINAL_LANE_STATUSES = new Set<LaneLiveCursor['liveStatus']>([
