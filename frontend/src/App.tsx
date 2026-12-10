@@ -13,7 +13,11 @@ import {
 import { detectInitialLocale, saveLocale, t, type Locale } from './lib/i18n';
 import { kvDelete, kvGet, kvSet } from './lib/idb';
 import { clearSession, loadSession, saveSession, type SessionConfig } from './lib/session';
-import { F2StompManager, type WsConnectionState } from './lib/stompClient';
+import {
+  F2StompManager,
+  LaneLiveUpdateCoalescer,
+  type WsConnectionState,
+} from './lib/stompClient';
 import {
   buildBackupExportJson,
   createSessionSingleFlight,
@@ -216,9 +220,57 @@ export function App() {
   const reconcileSingleFlightRef = useRef(createSessionSingleFlight(() => sessionGenRef.current));
   const runOutboxFlushRef = useRef<() => Promise<void>>(async () => {});
 
+  // Per-lane STOMP live-update coalescer (microtask-leading + 75ms trailing) to prevent inbound worker races on bursts (E2E5-1)
+  const liveCoalescerRef = useRef<LaneLiveUpdateCoalescer | null>(null);
+  if (!liveCoalescerRef.current) {
+    liveCoalescerRef.current = new LaneLiveUpdateCoalescer({
+      windowMs: 75,
+      canPublish: () => Boolean(effectiveOnlineRef.current && stompRef.current?.isConnected),
+      isStale: (entry) =>
+        sessionGenRef.current !== entry.reqGen ||
+        latestHeatByIdRef.current[entry.heatId]?.timer.status === 'SCHEDULED',
+      onBeforePublish: (entry) => {
+        // Refresh anti-flicker guard when trailing frame actually leaves so earlier echoes cannot roll back (E2E5-1)
+        lastLocalTapAtRef.current[entry.key] = Date.now();
+      },
+      publish: (entry) =>
+        Boolean(stompRef.current?.publishLaneUpdate(entry.heatId, entry.laneNumber, entry.payload)),
+      onPublishSuccess: (entry) => {
+        const liveOutboxKey = `live:${entry.heatId}:${entry.laneNumber}`;
+        if (outboxRef.current.some((i) => i.key === liveOutboxKey)) {
+          void removeOutboxItem(liveOutboxKey).then(async () => {
+            if (sessionGenRef.current !== entry.reqGen) return;
+            const refreshed = await listOutbox();
+            if (sessionGenRef.current !== entry.reqGen) return;
+            outboxRef.current = refreshed;
+            setOutbox(refreshed);
+          });
+        }
+      },
+      onFallback: (entry) => {
+        if (
+          sessionGenRef.current !== entry.reqGen ||
+          latestHeatByIdRef.current[entry.heatId]?.timer.status === 'SCHEDULED'
+        ) {
+          return;
+        }
+        void enqueueLiveUpdate(entry.heatId, entry.laneNumber, entry.label, entry.payload).then(
+          async () => {
+            if (sessionGenRef.current !== entry.reqGen) return;
+            const refreshed = await listOutbox();
+            if (sessionGenRef.current !== entry.reqGen) return;
+            outboxRef.current = refreshed;
+            setOutbox(refreshed);
+          }
+        );
+      },
+    });
+  }
+
   const resetSessionPipelines = useCallback(() => {
     sessionGenRef.current += 1;
     setSessionGen(sessionGenRef.current);
+    liveCoalescerRef.current?.cancelAll();
     reconcileSingleFlightRef.current.reset();
     outboxSingleFlightRef.current.reset();
     setRefreshing(false);
@@ -238,6 +290,7 @@ export function App() {
   );
 
   const navigate = useCallback((next: Route, replace = false) => {
+    liveCoalescerRef.current?.flushAll();
     setRoute(next);
     const path = routeToPath(next);
     if (window.location.pathname !== path) {
@@ -256,6 +309,7 @@ export function App() {
   // Browser back/forward sync
   useEffect(() => {
     const onPopState = () => {
+      liveCoalescerRef.current?.flushAll();
       const parsed = parseRoute(window.location.pathname);
       setRoute(session ? parsed : { name: 'login' });
     };
@@ -273,8 +327,12 @@ export function App() {
       setIsBrowserOnline(false);
       setServerReachable(false);
       effectiveOnlineRef.current = false;
-      // Immediately tear down half-open WebSocket so live taps queue to outbox instead of dropping (E2E2-1)
+      // Immediately tear down half-open WebSocket and enqueue any pending coalesced live update (E2E2-1, E2E5-1)
       stompRef.current?.disconnect();
+      liveCoalescerRef.current?.flushAllToFallback();
+    };
+    const onPageHide = () => {
+      liveCoalescerRef.current?.flushAll();
     };
     const onStorage = (e: StorageEvent) => {
       if (e.key === 'f2.color-scheme') {
@@ -291,11 +349,13 @@ export function App() {
 
     window.addEventListener('online', onOnline);
     window.addEventListener('offline', onOffline);
+    window.addEventListener('pagehide', onPageHide);
     window.addEventListener('storage', onStorage);
     window.addEventListener('beforeinstallprompt', onBeforeInstall);
     return () => {
       window.removeEventListener('online', onOnline);
       window.removeEventListener('offline', onOffline);
+      window.removeEventListener('pagehide', onPageHide);
       window.removeEventListener('storage', onStorage);
       window.removeEventListener('beforeinstallprompt', onBeforeInstall);
     };
@@ -387,9 +447,11 @@ export function App() {
     }, 450);
   }, []);
 
-  // Cleanup any deferred countdown-finish promotion and heat-cache timers on unmount
+  // Cleanup any deferred countdown-finish promotion, heat-cache, and coalescer timers on unmount
   useEffect(() => {
     return () => {
+      liveCoalescerRef.current?.flushAll();
+      liveCoalescerRef.current?.cancelAll();
       clearAllDeferredPromotionTimers();
       clearAllHeatCacheTimers();
     };
@@ -564,6 +626,7 @@ export function App() {
     const outboxKeysToDrop: string[] = [];
     for (const h of toReset) {
       clearDeferredPromotionTimer(h.id);
+      liveCoalescerRef.current?.cancelForHeat(h.id);
       for (const l of h.lanes) {
         const key = `${h.id}:${l.laneNumber}`;
         kvDelete(`laneDraft:${key}`).catch(() => {});
@@ -613,9 +676,12 @@ export function App() {
       );
       const now = Date.now();
       const isReset = incoming.timer.status === 'SCHEDULED' && !hadFallback;
+      if (isReset) {
+        liveCoalescerRef.current?.cancelForHeat(incoming.id);
+      }
 
       // Update local lane cursors unless the judge tapped locally within 900ms,
-      // has a queued offline update, or holds unsynced local fallback timer progress (AUD-5, AUD3-3)
+      // has a pending coalesced publish, a queued offline update, or unsynced local fallback progress (AUD-5, AUD3-3, E2E5-1)
       const heatWorkout = workoutsRef.current.find((w) => w.id === incoming.workoutId) ?? null;
       setLocalCursors((prev) => {
         let changed = false;
@@ -623,6 +689,7 @@ export function App() {
         for (const l of incoming.lanes) {
           const key = `${incoming.id}:${l.laneNumber}`;
           const hasQueued = outboxRef.current.some((i) => i.key === `live:${key}`);
+          const hasPendingPublish = Boolean(liveCoalescerRef.current?.hasPending(key));
           const recentTap = now - (lastLocalTapAtRef.current[key] ?? 0) < 900;
           const preserveFallback = shouldPreserveLocalFallbackCursor(
             incoming.timer.status,
@@ -631,7 +698,7 @@ export function App() {
             l
           );
           if (preserveFallback) continue;
-          if (isReset || (!hasQueued && !recentTap)) {
+          if (isReset || (!hasQueued && !recentTap && !hasPendingPublish)) {
             next[key] = isReset
               ? laneToCursor(l)
               : reconcileServerLaneCursor(l, heatWorkout, localBlockCursorsRef.current[key]);
@@ -721,6 +788,7 @@ export function App() {
               const key = `${h.id}:${l.laneNumber}`;
               if (!next[key]) continue;
               const hasQueued = outboxRef.current.some((i) => i.key === `live:${key}`);
+              const hasPendingPublish = Boolean(liveCoalescerRef.current?.hasPending(key));
               const recentTap = now - (lastLocalTapAtRef.current[key] ?? 0) < 900;
               const preserveFallback = shouldPreserveLocalFallbackCursor(
                 h.timer.status,
@@ -728,7 +796,7 @@ export function App() {
                 prev[key],
                 l
               );
-              if (hasQueued || recentTap || preserveFallback) continue;
+              if (hasQueued || recentTap || hasPendingPublish || preserveFallback) continue;
               next[key] = reconcileServerLaneCursor(
                 l,
                 heatWorkout,
@@ -952,12 +1020,15 @@ export function App() {
         }
       },
       onAuthError: () => {
+        authRequiredRef.current = true;
         setAuthRequired(true);
+        liveCoalescerRef.current?.flushAllToFallback();
       },
       onTransportDrop: () => {
-        // Server stopped or unreachable while Wi-Fi may still be up: expose OFFLINE + local fallback timer (AUD2-4)
+        // Server stopped or unreachable while Wi-Fi may still be up: expose OFFLINE + preserve pending coalesced taps (AUD2-4, E2E5-1)
         setServerReachable(false);
         effectiveOnlineRef.current = false;
+        liveCoalescerRef.current?.flushAllToFallback();
       },
     });
     stompRef.current = mgr;
@@ -1160,7 +1231,11 @@ export function App() {
       if (!activeHeat || !activeLane || !session) return;
       const key = `${activeHeat.id}:${activeLane.laneNumber}`;
       lastLocalTapAtRef.current[key] = Date.now();
-      setLocalCursors((prev) => ({ ...prev, [key]: next }));
+      setLocalCursors((prev) => {
+        const updated = { ...prev, [key]: next };
+        localCursorsRef.current = updated;
+        return updated;
+      });
       kvSet(`laneDraft:${key}`, next).catch(() => {});
 
       const sortedBlocks = sortBlocks(activeWorkout);
@@ -1194,23 +1269,17 @@ export function App() {
         judgeCode: session.judgeCode || undefined,
       };
 
-      // Send immediately via STOMP if transport is live & reachable, otherwise coalesce into IndexedDB outbox (E2E2-1)
-      const sentWs = Boolean(
-        effectiveOnlineRef.current &&
-          stompRef.current?.publishLaneUpdate(activeHeat.id, activeLane.laneNumber, payload)
-      );
-
-      const liveOutboxKey = `live:${activeHeat.id}:${activeLane.laneNumber}`;
-      if (sentWs) {
-        if (outboxRef.current.some((i) => i.key === liveOutboxKey)) {
-          await removeOutboxItem(liveOutboxKey);
-          setOutbox(await listOutbox());
-        }
-      } else {
-        const label = `H${activeHeat.heatNumber} · L${activeLane.laneNumber} (${activeLane.participantName || ''})`;
-        await enqueueLiveUpdate(activeHeat.id, activeLane.laneNumber, label, payload);
-        setOutbox(await listOutbox());
-      }
+      // Coalesce burst taps per lane before publishing over STOMP (microtask-leading + 75ms trailing;
+      // milestones flush immediately; offline/drop enqueues to IndexedDB outbox) (E2E2-1, E2E5-1)
+      const label = `H${activeHeat.heatNumber} · L${activeLane.laneNumber} (${activeLane.participantName || ''})`;
+      liveCoalescerRef.current?.enqueue({
+        key,
+        heatId: activeHeat.id,
+        laneNumber: activeLane.laneNumber,
+        label,
+        payload,
+        reqGen: sessionGenRef.current,
+      });
     },
     [activeHeat, activeLane, activeWorkout, session]
   );
