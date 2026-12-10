@@ -323,106 +323,109 @@ export function App() {
     };
   }, []);
 
-  const promoteFallbackProgressForHeat = useCallback(async (incoming: HeatResponse) => {
-    const serverStarted =
-      incoming.timer.status !== 'SCHEDULED' && incoming.timer.status !== 'WARMUP';
-    if (!serverStarted) return;
-    if (promotingFallbackHeatsRef.current.has(incoming.id)) return;
+  const promoteFallbackProgressForHeat = useCallback(
+    async (incoming: HeatResponse, options?: { skipAutoFlush?: boolean }) => {
+      const serverStarted =
+        incoming.timer.status !== 'SCHEDULED' && incoming.timer.status !== 'WARMUP';
+      if (!serverStarted) return;
+      if (promotingFallbackHeatsRef.current.has(incoming.id)) return;
 
-    promotingFallbackHeatsRef.current.add(incoming.id);
-    try {
-      const persistedFallbacks = await loadLocalFallbackTimers();
-      const hadFallback = Boolean(
-        localFallbackTimersRef.current[incoming.id] || persistedFallbacks[incoming.id]
-      );
-      if (!hadFallback) return;
-
-      const candidates = await loadFallbackPromotionCandidates(incoming, localCursorsRef.current);
-      const canSyncLive = ['COUNTDOWN', 'RUNNING', 'PAUSED', 'FINISHED'].includes(
-        incoming.timer.status
-      );
-
-      if (candidates.length > 0) {
-        // Ensure localCursors holds the recovered drafts immediately (even if hydrated from IDB after reload)
-        setLocalCursors((prev) => {
-          const next = { ...prev };
-          for (const { key, cursor } of candidates) {
-            next[key] = cursor;
-          }
-          localCursorsRef.current = next;
-          return next;
-        });
-      }
-
-      if (canSyncLive && candidates.length > 0) {
-        const countdownCheck = isCountdownBlockingFinish(
-          incoming.timer,
-          Date.now(),
-          clockOffsetMsRef.current,
-          candidates.map((c) => c.cursor)
+      promotingFallbackHeatsRef.current.add(incoming.id);
+      try {
+        const persistedFallbacks = await loadLocalFallbackTimers();
+        const hadFallback = Boolean(
+          localFallbackTimersRef.current[incoming.id] || persistedFallbacks[incoming.id]
         );
-        if (countdownCheck.blocked) {
-          // Defer promotion until server countdown reaches 00:00 so backend doesn't reject FINISHED with HTTP 400 (AUD2-1)
-          if (incoming.timer.status === 'COUNTDOWN') {
-            if (deferredPromotionTimersRef.current[incoming.id]) {
-              window.clearTimeout(deferredPromotionTimersRef.current[incoming.id]);
+        if (!hadFallback) return;
+
+        const candidates = await loadFallbackPromotionCandidates(incoming, localCursorsRef.current);
+        const canSyncLive = ['COUNTDOWN', 'RUNNING', 'PAUSED', 'FINISHED'].includes(
+          incoming.timer.status
+        );
+
+        if (candidates.length > 0) {
+          // Ensure localCursors holds the recovered drafts immediately (even if hydrated from IDB after reload)
+          setLocalCursors((prev) => {
+            const next = { ...prev };
+            for (const { key, cursor } of candidates) {
+              next[key] = cursor;
             }
-            deferredPromotionTimersRef.current[incoming.id] = window.setTimeout(() => {
-              delete deferredPromotionTimersRef.current[incoming.id];
-              promoteFallbackProgressForHeat(incoming);
-            }, countdownCheck.retryDelayMs);
-          }
-          return;
+            localCursorsRef.current = next;
+            return next;
+          });
         }
 
-        const judgeCode = sessionRef.current?.judgeCode || undefined;
-        await Promise.all(
-          candidates.map(({ lane, cursor }) =>
-            enqueueLiveUpdate(
-              incoming.id,
-              lane.laneNumber,
-              `H${incoming.heatNumber} · L${lane.laneNumber} (${lane.participantName || ''})`,
-              {
-                liveStatus: cursor.liveStatus,
-                currentBlockIndex: cursor.currentBlockIndex,
-                currentRound: cursor.currentRound,
-                currentMovementIndex: cursor.currentMovementIndex,
-                currentReps: cursor.currentReps,
-                noRepCount: cursor.noRepCount,
-                currentWeight: cursor.currentWeight,
-                tiebreakSeconds: cursor.lastTiebreakSeconds,
-                finishTimeSeconds: cursor.liveStatus === 'FINISHED' ? cursor.finishTimeSeconds : null,
-                judgeCode,
+        if (canSyncLive && candidates.length > 0) {
+          const countdownCheck = isCountdownBlockingFinish(
+            incoming.timer,
+            Date.now(),
+            clockOffsetMsRef.current,
+            candidates.map((c) => c.cursor)
+          );
+          if (countdownCheck.blocked) {
+            // Defer promotion until server countdown reaches 00:00 so backend doesn't reject FINISHED with HTTP 400 (AUD2-1)
+            if (incoming.timer.status === 'COUNTDOWN') {
+              if (deferredPromotionTimersRef.current[incoming.id]) {
+                window.clearTimeout(deferredPromotionTimersRef.current[incoming.id]);
               }
+              deferredPromotionTimersRef.current[incoming.id] = window.setTimeout(() => {
+                delete deferredPromotionTimersRef.current[incoming.id];
+                promoteFallbackProgressForHeat(incoming);
+              }, countdownCheck.retryDelayMs);
+            }
+            return;
+          }
+
+          const judgeCode = sessionRef.current?.judgeCode || undefined;
+          await Promise.all(
+            candidates.map(({ lane, cursor }) =>
+              enqueueLiveUpdate(
+                incoming.id,
+                lane.laneNumber,
+                `H${incoming.heatNumber} · L${lane.laneNumber} (${lane.participantName || ''})`,
+                {
+                  liveStatus: cursor.liveStatus,
+                  currentBlockIndex: cursor.currentBlockIndex,
+                  currentRound: cursor.currentRound,
+                  currentMovementIndex: cursor.currentMovementIndex,
+                  currentReps: cursor.currentReps,
+                  noRepCount: cursor.noRepCount,
+                  currentWeight: cursor.currentWeight,
+                  tiebreakSeconds: cursor.lastTiebreakSeconds,
+                  finishTimeSeconds: cursor.liveStatus === 'FINISHED' ? cursor.finishTimeSeconds : null,
+                  judgeCode,
+                }
+              )
             )
-          )
-        );
-        // Synchronize outboxRef BEFORE clearing localFallbackTimers so no STOMP frame can wipe localCursors (AUD2-1)
-        const updatedQueue = await listOutbox();
-        outboxRef.current = updatedQueue;
-        setOutbox(updatedQueue);
-      }
+          );
+          // Synchronize outboxRef BEFORE clearing localFallbackTimers so no STOMP frame can wipe localCursors (AUD2-1)
+          const updatedQueue = await listOutbox();
+          outboxRef.current = updatedQueue;
+          setOutbox(updatedQueue);
+        }
 
-      if (deferredPromotionTimersRef.current[incoming.id]) {
-        window.clearTimeout(deferredPromotionTimersRef.current[incoming.id]);
-        delete deferredPromotionTimersRef.current[incoming.id];
-      }
+        if (deferredPromotionTimersRef.current[incoming.id]) {
+          window.clearTimeout(deferredPromotionTimersRef.current[incoming.id]);
+          delete deferredPromotionTimersRef.current[incoming.id];
+        }
 
-      const nextFallbacks = { ...persistedFallbacks, ...localFallbackTimersRef.current };
-      delete nextFallbacks[incoming.id];
-      localFallbackTimersRef.current = nextFallbacks;
-      await saveLocalFallbackTimers(nextFallbacks);
-      setLocalFallbackTimers(nextFallbacks);
+        const nextFallbacks = { ...persistedFallbacks, ...localFallbackTimersRef.current };
+        delete nextFallbacks[incoming.id];
+        localFallbackTimersRef.current = nextFallbacks;
+        await saveLocalFallbackTimers(nextFallbacks);
+        setLocalFallbackTimers(nextFallbacks);
 
-      if (canSyncLive && candidates.length > 0) {
-        runOutboxFlushRef.current();
+        if (canSyncLive && candidates.length > 0 && !options?.skipAutoFlush) {
+          runOutboxFlushRef.current();
+        }
+      } catch {
+        // keep fallback timer intact so next reconnect retries cleanly
+      } finally {
+        promotingFallbackHeatsRef.current.delete(incoming.id);
       }
-    } catch {
-      // keep fallback timer intact so next reconnect retries cleanly
-    } finally {
-      promotingFallbackHeatsRef.current.delete(incoming.id);
-    }
-  }, []);
+    },
+    []
+  );
 
   const purgeResetHeatsState = useCallback(async (candidates: HeatResponse[]) => {
     const scheduled = candidates.filter((h) => h.timer.status === 'SCHEDULED');
@@ -576,10 +579,11 @@ export function App() {
           clockOffsetMsRef.current = nextOffset;
           setClockOffsetMs(nextOffset);
         }
-        purgeResetHeatsState(heatsRes.value).catch(() => {});
-        for (const h of heatsRes.value) {
-          promoteFallbackProgressForHeat(h);
-        }
+        // Await reset-heat purge and fallback promotion BEFORE refreshAllData returns so subsequent outbox flush never races (E2E3-1, E2E3-2)
+        await purgeResetHeatsState(heatsRes.value);
+        await Promise.all(
+          heatsRes.value.map((h) => promoteFallbackProgressForHeat(h, { skipAutoFlush: true }))
+        );
       }
       if (judgesRes.status === 'fulfilled') {
         patch.judges = judgesRes.value;
@@ -675,6 +679,40 @@ export function App() {
   const mergeHeatFromServerRef = useRef(mergeHeatFromServer);
   mergeHeatFromServerRef.current = mergeHeatFromServer;
 
+  // Unified reconnect pipeline: refresh server state (awaiting reset purges + fallback promotion) BEFORE flushing outbox (E2E3-1, E2E3-2, AUD3-4)
+  const reconcilingRef = useRef<Promise<void> | null>(null);
+  const reconcileAndFlush = useCallback(async () => {
+    if (!api) return;
+    if (reconcilingRef.current) {
+      await reconcilingRef.current;
+      return;
+    }
+    const reqGen = sessionGenRef.current;
+    const run = (async () => {
+      await refreshAllData();
+      if (sessionGenRef.current !== reqGen) return;
+      if (sessionRef.current?.offlineOnly || authRequiredRef.current) return;
+      await runOutboxFlush();
+    })().finally(() => {
+      if (reconcilingRef.current === run) {
+        reconcilingRef.current = null;
+      }
+    });
+    reconcilingRef.current = run;
+    return run;
+  }, [api, refreshAllData, runOutboxFlush]);
+
+  const reconcileAndFlushRef = useRef(reconcileAndFlush);
+  reconcileAndFlushRef.current = reconcileAndFlush;
+
+  const ensureStompConnected = useCallback(() => {
+    const curSession = sessionRef.current;
+    if (!curSession || curSession.offlineOnly || authRequiredRef.current) return;
+    if (stompRef.current && !stompRef.current.isActive) {
+      stompRef.current.connect(curSession.serverUrl, curSession.apiKey, curSession.judgeCode);
+    }
+  }, []);
+
   const probeOfflineSessionAuth = useCallback(
     (currentSession: SessionConfig, currentApi: F2ApiClient, cancelledFn?: () => boolean) => {
       currentApi
@@ -741,7 +779,7 @@ export function App() {
         if (st === 'connected') {
           setServerReachable(true);
           setAuthRequired(false);
-          runOutboxFlushRef.current();
+          reconcileAndFlushRef.current();
         }
       },
       onHeatUpdate: (heat) => {
@@ -767,7 +805,7 @@ export function App() {
     stompRef.current = mgr;
     // Always attempt LAN server connection & initial refresh even when navigator.onLine is false (E2E-2)
     mgr.connect(session.serverUrl, session.apiKey, session.judgeCode);
-    refreshAllData();
+    reconcileAndFlushRef.current();
 
     return () => {
       mgr.disconnect();
@@ -775,9 +813,9 @@ export function App() {
     };
   }, [session?.serverUrl, session?.apiKey, session?.judgeCode, session?.offlineOnly, sessionGen]);
 
-  // Reconnect & flush when browser regains network
+  // Reconnect STOMP & run ordered refresh -> purge/promote -> flush when browser or LAN server becomes reachable (E2E3-1, E2E3-2, AUD3-4)
   useEffect(() => {
-    if (!session || !isBrowserOnline) return;
+    if (!session || (!isBrowserOnline && !serverReachable)) return;
     if (session.offlineOnly) {
       if (api) {
         let cancelled = false;
@@ -789,11 +827,14 @@ export function App() {
       return;
     }
     if (authRequiredRef.current) return;
-    if (stompRef.current && !stompRef.current.isActive) {
-      stompRef.current.connect(session.serverUrl, session.apiKey, session.judgeCode);
+    const wasInactive = Boolean(stompRef.current && !stompRef.current.isActive);
+    if (wasInactive) {
+      stompRef.current!.connect(session.serverUrl, session.apiKey, session.judgeCode);
     }
-    runOutboxFlush();
-  }, [api, isBrowserOnline, probeOfflineSessionAuth, session]);
+    if (isBrowserOnline || wasInactive) {
+      reconcileAndFlushRef.current();
+    }
+  }, [api, isBrowserOnline, probeOfflineSessionAuth, serverReachable, session]);
 
   // Periodic background outbox retry every 12s while pending items exist
   useEffect(() => {
@@ -1163,8 +1204,8 @@ export function App() {
           lastSyncedAt={lastSyncedAt}
           refreshing={refreshing}
           onRefresh={() => {
-            refreshAllData();
-            runOutboxFlush();
+            ensureStompConnected();
+            reconcileAndFlush();
           }}
           onSetLaneLock={(lock: LaneLockConfig | null) => updatePrefs({ laneLock: lock })}
           onSelectLane={(heatId, laneNumber) => navigate({ name: 'lane', heatId, laneNumber })}
@@ -1299,7 +1340,10 @@ export function App() {
         outbox={outbox}
         receipts={receipts}
         syncing={syncingOutbox}
-        onSyncNow={() => runOutboxFlush()}
+        onSyncNow={() => {
+          ensureStompConnected();
+          reconcileAndFlush();
+        }}
         onRetryItem={async (key) => {
           await markOutboxItemPending(key);
           setOutbox(await listOutbox());
