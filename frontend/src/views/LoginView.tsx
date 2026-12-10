@@ -2,6 +2,7 @@ import { useEffect, useState } from 'preact/hooks';
 import { ApiError, F2ApiClient } from '../lib/api';
 import { t, type Locale } from '../lib/i18n';
 import { normalizeServerUrl, sessionFromAuthMe, type SessionConfig } from '../lib/session';
+import { applyEventBrandColor } from '../lib/theme';
 import type { EventConfigResponse, JudgeResponse } from '../types/api';
 import { IconCheck, IconChevronRight, IconShield, IconWifiOff } from '../components/Icons';
 
@@ -42,8 +43,11 @@ export function LoginView({
       if (authRes.status === 'fulfilled' && !authRes.value.securityEnabled) {
         setOpenLanDetected(true);
       }
-      if (cfgRes.status === 'fulfilled' && cfgRes.value.name) {
-        setServerEventName(cfgRes.value.name);
+      if (cfgRes.status === 'fulfilled') {
+        if (cfgRes.value.name) {
+          setServerEventName(cfgRes.value.name);
+        }
+        applyEventBrandColor(cfgRes.value.brandPrimaryColor);
       }
     });
     return () => {
@@ -53,6 +57,7 @@ export function LoginView({
 
   async function handleConnect(e: Event) {
     e.preventDefault();
+    if (submitting) return;
     setErrorMsg(null);
     setSubmitting(true);
 
@@ -214,7 +219,7 @@ export function LoginView({
           </h1>
           <p class="mt-1 text-sm text-[var(--ink-secondary)]">{t(locale, 'loginSubtitle')}</p>
 
-          {openLanDetected && (
+          {openLanDetected && !serverUrl.trim() && (
             <div class="mt-3 flex items-center gap-2 rounded-md border border-[var(--signal-live)] bg-[var(--signal-live-soft)] px-3 py-2 text-xs font-medium text-[var(--signal-live)]">
               <IconCheck size={15} />
               <span>{t(locale, 'openLanBanner')}</span>
@@ -223,23 +228,21 @@ export function LoginView({
         </div>
 
         <form onSubmit={handleConnect} class="space-y-4 p-5">
-          {!openLanDetected && (
-            <div>
-              <label class="block text-xs font-semibold tracking-wide uppercase text-[var(--ink-secondary)]">
-                {t(locale, 'apiKey')}
-              </label>
-              <input
-                name="apiKey"
-                type="password"
-                value={apiKey}
-                onInput={(e) => setApiKey((e.target as HTMLInputElement).value)}
-                placeholder={t(locale, 'apiKeyPlaceholder')}
-                autocomplete="current-password"
-                required={!openLanDetected}
-                class="font-tabular mt-1.5 h-11 w-full rounded-md border border-[var(--border-strong)] bg-[var(--bg-recessed)] px-3 text-sm text-[var(--ink-primary)] placeholder:font-sans placeholder:text-[var(--ink-muted)]"
-              />
-            </div>
-          )}
+          <div>
+            <label class="block text-xs font-semibold tracking-wide uppercase text-[var(--ink-secondary)]">
+              {t(locale, 'apiKey')}
+            </label>
+            <input
+              name="apiKey"
+              type="password"
+              value={apiKey}
+              onInput={(e) => setApiKey((e.target as HTMLInputElement).value)}
+              placeholder={t(locale, 'apiKeyPlaceholder')}
+              autocomplete="current-password"
+              required={!(openLanDetected && !serverUrl.trim())}
+              class="font-tabular mt-1.5 h-11 w-full rounded-md border border-[var(--border-strong)] bg-[var(--bg-recessed)] px-3 text-sm text-[var(--ink-primary)] placeholder:font-sans placeholder:text-[var(--ink-muted)]"
+            />
+          </div>
 
           <div>
             <label class="block text-xs font-semibold tracking-wide uppercase text-[var(--ink-secondary)]">
