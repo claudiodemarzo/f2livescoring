@@ -165,6 +165,9 @@ export function App() {
 
   // Drawers & dialogs
   const [notesOpen, setNotesOpen] = useState(false);
+  const notesOpenRef = useRef(notesOpen);
+  notesOpenRef.current = notesOpen;
+  const seenNoteIdsRef = useRef<Set<number>>(new Set());
   const [unreadNotes, setUnreadNotes] = useState(0);
   const [syncOpen, setSyncOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
@@ -271,6 +274,7 @@ export function App() {
       if (bundle.heats.length) setHeats((cur) => (cur.length > 0 ? cur : bundle.heats));
       if (bundle.judges.length) setJudges((cur) => (cur.length > 0 ? cur : bundle.judges));
       if (bundle.judgeNotes.length) {
+        for (const n of bundle.judgeNotes) seenNoteIdsRef.current.add(n.id);
         setJudgeNotes((cur) => (cur.length > 0 ? cur : bundle.judgeNotes));
       }
       if (bundle.lastSyncedAt) setLastSyncedAt((cur) => cur ?? bundle.lastSyncedAt);
@@ -443,6 +447,7 @@ export function App() {
         setJudges(judgesRes.value);
       }
       if (notesRes.status === 'fulfilled') {
+        for (const n of notesRes.value) seenNoteIdsRef.current.add(n.id);
         patch.judgeNotes = notesRes.value;
         setJudgeNotes(notesRes.value);
       }
@@ -505,6 +510,7 @@ export function App() {
           mergeHeatFromServer(h);
         }
         if (res.postedNotes.length > 0) {
+          for (const n of res.postedNotes) seenNoteIdsRef.current.add(n.id);
           setJudgeNotes((prev) => {
             const ids = new Set(prev.map((n) => n.id));
             return [...res.postedNotes.filter((n) => !ids.has(n.id)), ...prev];
@@ -594,8 +600,12 @@ export function App() {
         mergeHeatFromServerRef.current(heat);
       },
       onJudgeNote: (note) => {
+        const alreadySeen = seenNoteIdsRef.current.has(note.id);
+        seenNoteIdsRef.current.add(note.id);
         setJudgeNotes((prev) => (prev.some((n) => n.id === note.id) ? prev : [note, ...prev]));
-        setUnreadNotes((u) => (notesOpen ? 0 : u + 1));
+        if (!alreadySeen && !notesOpenRef.current) {
+          setUnreadNotes((u) => u + 1);
+        }
       },
       onAuthError: () => {
         setAuthRequired(true);
@@ -833,6 +843,7 @@ export function App() {
     if (effectiveOnline && api) {
       try {
         const created = await api.postJudgeNote(payload);
+        seenNoteIdsRef.current.add(created.id);
         setServerReachable(true);
         setJudgeNotes((prev) => (prev.some((n) => n.id === created.id) ? prev : [created, ...prev]));
         return;
