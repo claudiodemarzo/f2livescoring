@@ -69,10 +69,20 @@ export function HeadJudgeView({
 
   const projected = projectHeatTimer(heat.timer, nowMs, clockOffsetMs);
 
+  const participantIdsKey = heat.lanes.map((l) => l.participantId ?? '').join(',');
   const heatParticipantIds = useMemo(
-    () => new Set(heat.lanes.map((l) => l.participantId).filter((id): id is number => id != null)),
-    [heat.lanes]
+    () =>
+      new Set(
+        participantIdsKey
+          .split(',')
+          .filter(Boolean)
+          .map((id) => Number(id))
+      ),
+    [participantIdsKey]
   );
+
+  const localeRef = useRef(locale);
+  localeRef.current = locale;
 
   const sameWorkoutScheduledHeats = useMemo(
     () =>
@@ -94,13 +104,13 @@ export function HeadJudgeView({
       setScores(allWorkoutScores.filter((s) => heatParticipantIds.has(s.participantId)));
     } catch (err) {
       if (scoresReqSeqRef.current !== reqId) return;
-      setBannerError(err instanceof ApiError ? err.message : t(locale, 'serverUnreachable'));
+      setBannerError(err instanceof ApiError ? err.message : t(localeRef.current, 'serverUnreachable'));
     } finally {
       if (scoresReqSeqRef.current === reqId) {
         setLoadingScores(false);
       }
     }
-  }, [api, heat.workoutId, heatParticipantIds, locale]);
+  }, [api, heat.workoutId, heatParticipantIds]);
 
   useEffect(() => {
     if (tab === 'scores') {
