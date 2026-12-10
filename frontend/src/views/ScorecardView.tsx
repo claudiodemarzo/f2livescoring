@@ -41,6 +41,7 @@ interface ScorecardViewProps {
   api: F2ApiClient;
   nextLockedHeat: { heatId: number; heatNumber: number; laneNumber: number } | null;
   onSubmitted: () => void;
+  onAuthRequired?: () => void;
   onBackToLane: () => void;
   onGoNextLockedHeat?: (heatId: number, laneNumber: number) => void;
 }
@@ -155,6 +156,7 @@ export function ScorecardView({
   api,
   nextLockedHeat,
   onSubmitted,
+  onAuthRequired,
   onBackToLane,
   onGoNextLockedHeat,
 }: ScorecardViewProps) {
@@ -365,6 +367,31 @@ export function ScorecardView({
 
     setSubmitting(true);
     try {
+      if (session.offlineOnly) {
+        // Offline-cached session has no API key: queue safely and prompt re-auth instead of losing score on 401 (AUD2-5)
+        await enqueueScoreSubmission({
+          heatId: heat.id,
+          laneNumber: lane.laneNumber,
+          participantName: lane.participantName || 'Athlete',
+          workoutName: heat.workoutName,
+          scoreLabel: blockLabel,
+          summaryText: summaryPreview,
+          payload: built,
+        });
+        setSubmittedReceipt((prev) => ({
+          ...prev,
+          [activeBlock.id]: {
+            status: 'queued',
+            display: summaryPreview,
+            confirmed: Boolean(pin),
+          },
+        }));
+        setPinModalOpen(false);
+        setAthletePin('');
+        onSubmitted();
+        onAuthRequired?.();
+        return;
+      }
       const saved = await api.submitScore(built);
       await removeOutboxItem(`score:${built.participantId}:${built.workoutBlockId}`);
       dirtyBlocksRef.current.delete(activeBlock.id);
@@ -390,8 +417,11 @@ export function ScorecardView({
       setAthletePin('');
       onSubmitted();
     } catch (err) {
-      if (err instanceof ApiError && (err.isNetworkError || err.status >= 500 || err.status === 429)) {
-        // Offline-first fallback: persist in outbox so judge never loses a scorecard
+      if (
+        err instanceof ApiError &&
+        (err.isNetworkError || err.status >= 500 || err.status === 429 || err.status === 401)
+      ) {
+        // Offline-first & 401-safe fallback: persist in outbox so judge never loses a scorecard (AUD2-5)
         await enqueueScoreSubmission({
           heatId: heat.id,
           laneNumber: lane.laneNumber,
@@ -412,6 +442,9 @@ export function ScorecardView({
         setPinModalOpen(false);
         setAthletePin('');
         onSubmitted();
+        if (err.status === 401) {
+          onAuthRequired?.();
+        }
       } else if (err instanceof ApiError && err.status === 403 && pinModalOpen) {
         setPinError(t(locale, 'athletePinInvalid'));
         setAthletePin('');

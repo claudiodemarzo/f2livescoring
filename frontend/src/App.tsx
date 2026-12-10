@@ -176,6 +176,7 @@ export function App() {
   const [authRequired, setAuthRequired] = useState(false);
   const authRequiredRef = useRef(authRequired);
   authRequiredRef.current = authRequired;
+  const [sessionGen, setSessionGen] = useState(0);
 
   // Drawers & dialogs
   const [notesOpen, setNotesOpen] = useState(false);
@@ -616,7 +617,44 @@ export function App() {
   const mergeHeatFromServerRef = useRef(mergeHeatFromServer);
   mergeHeatFromServerRef.current = mergeHeatFromServer;
 
-  // Connect STOMP + initial prefetch when session becomes active
+  const probeOfflineSessionAuth = useCallback(
+    (currentSession: SessionConfig, currentApi: F2ApiClient, cancelledFn?: () => boolean) => {
+      currentApi
+        .getAuthMe()
+        .then((me) => {
+          if (cancelledFn?.()) return;
+          setServerReachable(true);
+          if (!me.securityEnabled && me.canJudge) {
+            const upgraded: SessionConfig = {
+              ...currentSession,
+              offlineOnly: false,
+              securityEnabled: false,
+              role: me.role,
+              canJudge: me.canJudge,
+              canHeadJudge: me.canHeadJudge,
+              canAdmin: me.canAdmin,
+            };
+            saveSession(upgraded);
+            setSession(upgraded);
+            setAuthRequired(false);
+          } else {
+            setAuthRequired(true);
+          }
+        })
+        .catch((err) => {
+          if (cancelledFn?.()) return;
+          if (err instanceof ApiError && !err.isNetworkError) {
+            setServerReachable(true);
+            setAuthRequired(true);
+          } else {
+            setServerReachable(false);
+          }
+        });
+    },
+    []
+  );
+
+  // Connect STOMP + initial prefetch when session becomes active (or re-authenticated via sessionGen — AUD2-5)
   useEffect(() => {
     if (!session) {
       stompRef.current?.disconnect();
@@ -625,43 +663,13 @@ export function App() {
       return;
     }
 
-    // Offline-cached session has no API key: avoid STOMP auth-error loops and prompt for key when online (AUD-12)
+    // Offline-cached session has no API key: probe Open-LAN upgrade or prompt for key without STOMP error loops (AUD-12, AUD2-5)
     if (session.offlineOnly) {
       stompRef.current?.disconnect();
       stompRef.current = null;
       if (api) {
         let cancelled = false;
-        api
-          .getAuthMe()
-          .then((me) => {
-            if (cancelled) return;
-            setServerReachable(true);
-            if (!me.securityEnabled && me.canJudge) {
-              const upgraded: SessionConfig = {
-                ...session,
-                offlineOnly: false,
-                securityEnabled: false,
-                role: me.role,
-                canJudge: me.canJudge,
-                canHeadJudge: me.canHeadJudge,
-                canAdmin: me.canAdmin,
-              };
-              saveSession(upgraded);
-              setSession(upgraded);
-              setAuthRequired(false);
-            } else {
-              setAuthRequired(true);
-            }
-          })
-          .catch((err) => {
-            if (cancelled) return;
-            if (err instanceof ApiError && !err.isNetworkError) {
-              setServerReachable(true);
-              setAuthRequired(true);
-            } else {
-              setServerReachable(false);
-            }
-          });
+        probeOfflineSessionAuth(session, api, () => cancelled);
         return () => {
           cancelled = true;
         };
@@ -707,13 +715,19 @@ export function App() {
       mgr.disconnect();
       stompRef.current = null;
     };
-  }, [session?.serverUrl, session?.apiKey, session?.judgeCode, session?.offlineOnly]);
+  }, [session?.serverUrl, session?.apiKey, session?.judgeCode, session?.offlineOnly, sessionGen]);
 
   // Reconnect & flush when browser regains network
   useEffect(() => {
     if (!session || !isBrowserOnline) return;
     if (session.offlineOnly) {
-      setAuthRequired(true);
+      if (api) {
+        let cancelled = false;
+        probeOfflineSessionAuth(session, api, () => cancelled);
+        return () => {
+          cancelled = true;
+        };
+      }
       return;
     }
     if (authRequiredRef.current) return;
@@ -721,7 +735,7 @@ export function App() {
       stompRef.current.connect(session.serverUrl, session.apiKey, session.judgeCode);
     }
     runOutboxFlush();
-  }, [isBrowserOnline, session]);
+  }, [api, isBrowserOnline, probeOfflineSessionAuth, session]);
 
   // Periodic background outbox retry every 12s while pending items exist
   useEffect(() => {
@@ -1052,6 +1066,7 @@ export function App() {
             setSession(newSession);
             setServerReachable(true);
             setAuthRequired(false);
+            setSessionGen((g) => g + 1);
             if (loadedJudges.length > 0) setJudges(loadedJudges);
             navigate({ name: 'heats' }, true);
           }}
@@ -1128,6 +1143,7 @@ export function App() {
             setOutbox(await listOutbox());
             setReceipts(await loadLocalReceipts());
           }}
+          onAuthRequired={() => setAuthRequired(true)}
           onBackToLane={() =>
             navigate({ name: 'lane', heatId: activeHeat.id, laneNumber: activeLane.laneNumber })
           }
