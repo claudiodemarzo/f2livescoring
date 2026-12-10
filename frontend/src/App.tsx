@@ -641,9 +641,9 @@ export function App() {
     [promoteFallbackProgressForHeat, purgeResetHeatsState, schedulePersistHeatInCache]
   );
 
-  // Full offline prefetch of event data
-  const refreshAllData = useCallback(async () => {
-    if (!api) return;
+  // Full offline prefetch of event data; returns true when LAN server responded (even if partial)
+  const refreshAllData = useCallback(async (): Promise<boolean> => {
+    if (!api) return false;
     const reqGen = sessionGenRef.current;
     setRefreshing(true);
     try {
@@ -656,7 +656,7 @@ export function App() {
           api.getJudges(true),
           api.getJudgeNotes(),
         ]);
-      if (sessionGenRef.current !== reqGen) return;
+      if (sessionGenRef.current !== reqGen) return false;
 
       const patch: Partial<Omit<CachedEventBundle, 'lastSyncedAt'>> = {};
 
@@ -688,11 +688,11 @@ export function App() {
         }
         // Await reset-heat purge and fallback promotion BEFORE refreshAllData returns so subsequent outbox flush never races (E2E3-1, E2E3-2)
         await purgeResetHeatsState(heatsRes.value);
-        if (sessionGenRef.current !== reqGen) return;
+        if (sessionGenRef.current !== reqGen) return false;
         await Promise.all(
           heatsRes.value.map((h) => promoteFallbackProgressForHeat(h, { skipAutoFlush: true }))
         );
-        if (sessionGenRef.current !== reqGen) return;
+        if (sessionGenRef.current !== reqGen) return false;
 
         // Reconcile cached localCursors for non-SCHEDULED heats so lanes updated by other judges aren't masked (AUD3-7)
         const now = Date.now();
@@ -742,28 +742,31 @@ export function App() {
         (r) => r.status === 'rejected' && r.reason instanceof ApiError && r.reason.status === 401
       );
       if (any401) {
+        authRequiredRef.current = true;
         setAuthRequired(true);
       } else if (notesRes.status === 'fulfilled') {
+        authRequiredRef.current = false;
         setAuthRequired(false);
       }
 
       const syncedAt = new Date().toISOString();
       const merged = await mergeAndSaveCachedBundle(patch, syncedAt);
-      if (sessionGenRef.current !== reqGen) return;
+      if (sessionGenRef.current !== reqGen) return false;
       if (merged?.lastSyncedAt) {
         setLastSyncedAt(merged.lastSyncedAt);
         setServerReachable(true);
-      } else {
-        const allNetworkErrors = results.every(
-          (r) => r.status === 'rejected' && (!(r.reason instanceof ApiError) || r.reason.isNetworkError)
-        );
-        if (allNetworkErrors) {
-          setServerReachable(false);
-        } else {
-          // Server responded with an HTTP error (e.g. 401/403), meaning LAN server IS reachable
-          setServerReachable(true);
-        }
+        return true;
       }
+      const allNetworkErrors = results.every(
+        (r) => r.status === 'rejected' && (!(r.reason instanceof ApiError) || r.reason.isNetworkError)
+      );
+      if (allNetworkErrors) {
+        setServerReachable(false);
+        return false;
+      }
+      // Server responded with an HTTP error (e.g. 401/403), meaning LAN server IS reachable
+      setServerReachable(true);
+      return true;
     } finally {
       if (sessionGenRef.current === reqGen) {
         setRefreshing(false);
@@ -829,18 +832,24 @@ export function App() {
 
   // Unified reconnect pipeline: refresh server state (awaiting reset purges + fallback promotion) BEFORE flushing outbox (E2E3-1, E2E3-2, AUD3-4)
   const reconcilingRef = useRef<Promise<void> | null>(null);
+  const pendingReconcileRef = useRef(false);
   const reconcileAndFlush = useCallback(async () => {
     if (!api) return;
     if (reconcilingRef.current) {
+      pendingReconcileRef.current = true;
       await reconcilingRef.current;
       return;
     }
     const reqGen = sessionGenRef.current;
     const run = (async () => {
-      await refreshAllData();
-      if (sessionGenRef.current !== reqGen) return;
-      if (sessionRef.current?.offlineOnly || authRequiredRef.current) return;
-      await runOutboxFlush();
+      do {
+        pendingReconcileRef.current = false;
+        const reachable = await refreshAllData();
+        if (sessionGenRef.current !== reqGen) break;
+        if (!reachable || sessionRef.current?.offlineOnly || authRequiredRef.current) continue;
+        await runOutboxFlush();
+        if (sessionGenRef.current !== reqGen) break;
+      } while (pendingReconcileRef.current);
     })().finally(() => {
       if (reconcilingRef.current === run) {
         reconcilingRef.current = null;
@@ -1570,6 +1579,8 @@ export function App() {
           clearAllDeferredPromotionTimers();
           clearAllHeatCacheTimers();
           latestHeatByIdRef.current = {};
+          pendingReconcileRef.current = false;
+          pendingFlushRef.current = false;
           sessionGenRef.current += 1;
           setSessionGen((g) => g + 1);
           setSession(null);
