@@ -1,7 +1,8 @@
-import { useEffect, useMemo, useState } from 'preact/hooks';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'preact/hooks';
 import { ApiError, type F2ApiClient } from '../lib/api';
 import { t, type Locale } from '../lib/i18n';
 import { formatClockMs, formatSeconds, projectHeatTimer } from '../lib/timerEngine';
+import { sortBlocks, unitToShortLabel } from '../lib/workoutEngine';
 import type { HeatResponse, ScoreResponse, WorkoutResponse } from '../types/api';
 import { NativeDialog } from '../components/NativeDialog';
 import {
@@ -54,6 +55,7 @@ export function HeadJudgeView({
   // Scores state
   const [scores, setScores] = useState<ScoreResponse[]>([]);
   const [loadingScores, setLoadingScores] = useState(false);
+  const scoresReqSeqRef = useRef(0);
 
   // Lane swap state
   const [sourceLane, setSourceLane] = useState<number>(heat.lanes[0]?.laneNumber ?? 1);
@@ -82,24 +84,41 @@ export function HeadJudgeView({
     [allHeats, heat.workoutId]
   );
 
-  async function loadHeatScores() {
+  const loadHeatScores = useCallback(async () => {
+    const reqId = ++scoresReqSeqRef.current;
     setLoadingScores(true);
     setBannerError(null);
     try {
       const allWorkoutScores = await api.getScores({ workoutId: heat.workoutId });
+      if (scoresReqSeqRef.current !== reqId) return;
       setScores(allWorkoutScores.filter((s) => heatParticipantIds.has(s.participantId)));
     } catch (err) {
+      if (scoresReqSeqRef.current !== reqId) return;
       setBannerError(err instanceof ApiError ? err.message : t(locale, 'serverUnreachable'));
     } finally {
-      setLoadingScores(false);
+      if (scoresReqSeqRef.current === reqId) {
+        setLoadingScores(false);
+      }
     }
-  }
+  }, [api, heat.workoutId, heatParticipantIds, locale]);
 
   useEffect(() => {
     if (tab === 'scores') {
       loadHeatScores();
     }
-  }, [tab, heat.workoutId]);
+    return () => {
+      // Cancel in-flight score fetch if tab/heat changes before resolving (AUD-20)
+      scoresReqSeqRef.current++;
+    };
+  }, [tab, heat.id, heat.workoutId, loadHeatScores]);
+
+  const canSwap = heat.timer.status === 'SCHEDULED' || heat.timer.status === 'WARMUP';
+
+  useEffect(() => {
+    if (tab === 'swap' && !canSwap) {
+      setTab('floor');
+    }
+  }, [tab, canSwap]);
 
   async function triggerTimer(action: string, countdown?: number) {
     setBannerError(null);
@@ -162,9 +181,9 @@ export function HeadJudgeView({
   }
 
   const status = projected.effectiveStatus;
-  const canSwap = heat.timer.status === 'SCHEDULED' || heat.timer.status === 'WARMUP';
   const targetHeatObj = sameWorkoutScheduledHeats.find((h) => h.id === targetHeatId) ?? heat;
-  const capSeconds = workout?.blocks?.[0]?.timeCapSeconds ?? null;
+  const sortedWorkoutBlocks = useMemo(() => sortBlocks(workout), [workout]);
+  const capSeconds = sortedWorkoutBlocks[0]?.timeCapSeconds ?? null;
 
   return (
     <main class="pb-safe mx-auto w-full max-w-6xl flex-1 space-y-4 px-3 py-4 sm:px-4">
@@ -465,7 +484,17 @@ export function HeadJudgeView({
                     {lane.finishTimeSeconds != null
                       ? `FIN ${formatSeconds(lane.finishTimeSeconds, true)}`
                       : lane.currentWeight != null
-                        ? `${lane.currentWeight} kg`
+                        ? `${lane.currentWeight} ${unitToShortLabel(
+                            (
+                              sortedWorkoutBlocks[
+                                Math.max(
+                                  0,
+                                  Math.min(lane.currentBlockIndex, sortedWorkoutBlocks.length - 1)
+                                )
+                              ] ?? sortedWorkoutBlocks[0]
+                            )?.movements?.[0]?.unit,
+                            'WEIGHT'
+                          )}`
                         : lane.liveStatus}
                   </span>
 
