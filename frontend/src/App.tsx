@@ -5,7 +5,7 @@ import { TopBar } from './components/TopBar';
 import { ApiError, F2ApiClient } from './lib/api';
 import { loadPreferences, savePreferences, type LaneLockConfig, type TerminalPreferences } from './lib/fieldTools';
 import { detectInitialLocale, saveLocale, t, type Locale } from './lib/i18n';
-import { kvGet, kvSet } from './lib/idb';
+import { kvDelete, kvGet, kvSet } from './lib/idb';
 import { clearSession, loadSession, saveSession, type SessionConfig } from './lib/session';
 import { F2StompManager, type WsConnectionState } from './lib/stompClient';
 import {
@@ -32,7 +32,7 @@ import {
   type ThemePreference,
 } from './lib/theme';
 import { computeClockOffsetMs, type LocalFallbackTimer } from './lib/timerEngine';
-import type { LaneLiveCursor } from './lib/workoutEngine';
+import { sortBlocks, type LaneLiveCursor } from './lib/workoutEngine';
 import type {
   ArenaResponse,
   EventConfigResponse,
@@ -129,6 +129,9 @@ export function App() {
 
   // Live judging local cursors & anti-flicker timestamps
   const [localCursors, setLocalCursors] = useState<Record<string, LaneLiveCursor>>({});
+  const [localBlockCursors, setLocalBlockCursors] = useState<
+    Record<string, Record<number, LaneLiveCursor>>
+  >({});
   const lastLocalTapAtRef = useRef<Record<string, number>>({});
   const [localFallbackTimers, setLocalFallbackTimers] = useState<Record<number, LocalFallbackTimer>>({});
   const [clockOffsetMs, setClockOffsetMs] = useState(0);
@@ -270,6 +273,22 @@ export function App() {
       }
       return changed ? next : prev;
     });
+
+    if (isReset) {
+      setLocalBlockCursors((prev) => {
+        let changed = false;
+        const next = { ...prev };
+        for (const l of incoming.lanes) {
+          const key = `${incoming.id}:${l.laneNumber}`;
+          if (next[key]) {
+            delete next[key];
+            changed = true;
+          }
+          kvDelete(`laneBlocks:${key}`).catch(() => {});
+        }
+        return changed ? next : prev;
+      });
+    }
 
     // Clear local fallback timer once the real server starts the heat
     if (incoming.timer.status !== 'SCHEDULED' && incoming.timer.status !== 'WARMUP') {
@@ -448,13 +467,27 @@ export function App() {
 
   useEffect(() => {
     if (!activeLaneKey) return;
-    kvGet<LaneLiveCursor>(`laneDraft:${activeLaneKey}`).then((draft) => {
+    let cancelled = false;
+    Promise.all([
+      kvGet<LaneLiveCursor>(`laneDraft:${activeLaneKey}`),
+      kvGet<Record<number, LaneLiveCursor>>(`laneBlocks:${activeLaneKey}`),
+    ]).then(([draft, blockDrafts]) => {
+      if (cancelled) return;
+      if (blockDrafts && Object.keys(blockDrafts).length > 0) {
+        setLocalBlockCursors((prev) => ({
+          ...prev,
+          [activeLaneKey]: { ...blockDrafts, ...(prev[activeLaneKey] ?? {}) },
+        }));
+      }
       if (!draft) return;
       const hasQueued = outboxRef.current.some((i) => i.key === `live:${activeLaneKey}`);
       if (hasQueued) {
         setLocalCursors((prev) => ({ ...prev, [activeLaneKey]: draft }));
       }
     });
+    return () => {
+      cancelled = true;
+    };
   }, [activeLaneKey]);
 
   const activeHeat = useMemo(
@@ -501,6 +534,12 @@ export function App() {
       : null;
   }, [activeHeat, heats, prefs.laneLock]);
 
+  const activeBlockCursors: Record<number, LaneLiveCursor> = useMemo(() => {
+    if (!activeHeat || !activeLane) return {};
+    const key = `${activeHeat.id}:${activeLane.laneNumber}`;
+    return localBlockCursors[key] ?? {};
+  }, [activeHeat, activeLane, localBlockCursors]);
+
   // Handle every live rep / no-rep / weight / tiebreak / finish tap
   const handleLaneCursorUpdate = useCallback(
     async (next: LaneLiveCursor, allowBackendSync: boolean) => {
@@ -509,6 +548,16 @@ export function App() {
       lastLocalTapAtRef.current[key] = Date.now();
       setLocalCursors((prev) => ({ ...prev, [key]: next }));
       kvSet(`laneDraft:${key}`, next).catch(() => {});
+
+      const sortedBlocks = sortBlocks(activeWorkout);
+      const currentBlock = sortedBlocks[next.currentBlockIndex];
+      if (currentBlock) {
+        setLocalBlockCursors((prev) => {
+          const laneMap = { ...(prev[key] ?? {}), [currentBlock.id]: next };
+          kvSet(`laneBlocks:${key}`, laneMap).catch(() => {});
+          return { ...prev, [key]: laneMap };
+        });
+      }
 
       if (!allowBackendSync) return;
 
@@ -536,7 +585,7 @@ export function App() {
         setOutbox(await listOutbox());
       }
     },
-    [activeHeat, activeLane, isBrowserOnline, session]
+    [activeHeat, activeLane, activeWorkout, isBrowserOnline, session]
   );
 
   // Guard leaving an active heat lane accidentally
@@ -734,6 +783,7 @@ export function App() {
           eventConfig={eventConfig}
           session={session}
           liveCursor={activeCursor}
+          blockCursors={activeBlockCursors}
           trackNoReps={prefs.trackNoReps}
           isOnline={isBrowserOnline}
           api={api}
@@ -757,6 +807,7 @@ export function App() {
           lane={activeLane}
           workout={activeWorkout}
           cursor={activeCursor}
+          blockCursors={activeBlockCursors}
           clockOffsetMs={clockOffsetMs}
           prefs={prefs}
           isOnline={isBrowserOnline}

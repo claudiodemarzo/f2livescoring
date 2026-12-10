@@ -4,7 +4,12 @@ import { t, type Locale } from '../lib/i18n';
 import type { SessionConfig } from '../lib/session';
 import { enqueueScoreSubmission, recordLocalReceipt } from '../lib/syncEngine';
 import { formatSeconds, parseTimeInputToSeconds } from '../lib/timerEngine';
-import { resolveBlockScoreType, unitToShortLabel, type LaneLiveCursor } from '../lib/workoutEngine';
+import {
+  resolveBlockScoreType,
+  sortBlocks,
+  unitToShortLabel,
+  type LaneLiveCursor,
+} from '../lib/workoutEngine';
 import type {
   EventConfigResponse,
   HeatLaneResponse,
@@ -26,6 +31,7 @@ interface ScorecardViewProps {
   eventConfig: EventConfigResponse | null;
   session: SessionConfig;
   liveCursor: LaneLiveCursor;
+  blockCursors: Record<number, LaneLiveCursor>;
   trackNoReps: boolean;
   isOnline: boolean;
   api: F2ApiClient;
@@ -49,7 +55,7 @@ interface BlockDraft {
 
 function initialDraftForBlock(
   block: WorkoutBlockResponse,
-  cursor: LaneLiveCursor,
+  cursor: LaneLiveCursor | null,
   existing?: ScoreResponse | null
 ): BlockDraft {
   if (existing) {
@@ -68,6 +74,20 @@ function initialDraftForBlock(
   }
 
   const scoreType = resolveBlockScoreType(block);
+  if (!cursor) {
+    return {
+      outcome: 'COMPLETED',
+      timeText: '',
+      repsText: scoreType === 'REPS' ? '0' : '',
+      numericText: '',
+      tiebreakText: '',
+      penaltyRepsText: '0',
+      penaltySecondsText: '0',
+      noRepText: '0',
+      notes: '',
+    };
+  }
+
   let outcome: ScoreOutcome = 'COMPLETED';
   if (cursor.liveStatus === 'CAPPED') outcome = 'CAPPED';
   else if (cursor.liveStatus === 'DNS') outcome = 'DNS';
@@ -80,8 +100,10 @@ function initialDraftForBlock(
       cursor.finishTimeSeconds != null ? formatSeconds(cursor.finishTimeSeconds, true) : '',
     repsText: String(cursor.currentReps ?? 0),
     numericText:
-      scoreType === 'WEIGHT' && cursor.currentWeight != null
-        ? String(cursor.currentWeight)
+      scoreType === 'WEIGHT'
+        ? cursor.currentWeight != null
+          ? String(cursor.currentWeight)
+          : ''
         : scoreType !== 'TIME' && scoreType !== 'REPS'
           ? String(cursor.currentReps ?? 0)
           : '',
@@ -123,6 +145,7 @@ export function ScorecardView({
   eventConfig,
   session,
   liveCursor,
+  blockCursors,
   trackNoReps,
   isOnline,
   api,
@@ -131,10 +154,14 @@ export function ScorecardView({
   onBackToLane,
   onGoNextLockedHeat,
 }: ScorecardViewProps) {
-  const scoredBlocks = useMemo(() => {
-    const blocks = workout?.blocks ?? [];
-    return [...blocks].filter((b) => b.scored).sort((a, b) => a.orderIndex - b.orderIndex);
-  }, [workout]);
+  const sortedAllBlocks = useMemo(() => sortBlocks(workout), [workout]);
+  const scoredBlocks = useMemo(() => sortedAllBlocks.filter((b) => b.scored), [sortedAllBlocks]);
+  const activeLiveBlockId = sortedAllBlocks[liveCursor.currentBlockIndex]?.id ?? null;
+
+  function cursorForBlock(blockId: number): LaneLiveCursor | null {
+    if (blockId === activeLiveBlockId) return liveCursor;
+    return blockCursors[blockId] ?? null;
+  }
 
   const [activeBlockIdx, setActiveBlockIdx] = useState(0);
   const [existingByBlock, setExistingByBlock] = useState<Record<number, ScoreResponse>>({});
@@ -176,12 +203,12 @@ export function ScorecardView({
       const next = { ...prev };
       for (const b of scoredBlocks) {
         if (!next[b.id]) {
-          next[b.id] = initialDraftForBlock(b, liveCursor, existingByBlock[b.id]);
+          next[b.id] = initialDraftForBlock(b, cursorForBlock(b.id), existingByBlock[b.id]);
         }
       }
       return next;
     });
-  }, [scoredBlocks, existingByBlock]);
+  }, [scoredBlocks, existingByBlock, blockCursors]);
 
   if (!activeBlock || !lane.participantId) {
     return (
@@ -193,7 +220,7 @@ export function ScorecardView({
 
   const draft =
     drafts[activeBlock.id] ??
-    initialDraftForBlock(activeBlock, liveCursor, existingByBlock[activeBlock.id]);
+    initialDraftForBlock(activeBlock, cursorForBlock(activeBlock.id), existingByBlock[activeBlock.id]);
   const scoreType = resolveBlockScoreType(activeBlock);
   const unitLabel = unitToShortLabel(activeBlock.movements[0]?.unit, scoreType);
   const blockLabel = activeBlock.scoreLabel || activeBlock.name || `Block ${activeBlock.orderIndex + 1}`;

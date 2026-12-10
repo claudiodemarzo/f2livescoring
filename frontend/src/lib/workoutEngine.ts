@@ -68,6 +68,11 @@ export function unitToShortLabel(unit: Unit | null | undefined, scoreType: Score
   }
 }
 
+export function sortBlocks(workout: WorkoutResponse | null | undefined): WorkoutBlockResponse[] {
+  if (!workout?.blocks?.length) return [];
+  return [...workout.blocks].sort((a, b) => a.orderIndex - b.orderIndex);
+}
+
 export function sortMovements(block: WorkoutBlockResponse | null | undefined): WorkoutMovementResponse[] {
   if (!block?.movements?.length) return [];
   return [...block.movements].sort((a, b) => a.orderIndex - b.orderIndex);
@@ -274,6 +279,65 @@ export function applyRepDelta(
     roundAdvanced,
     reachedTarget,
   };
+}
+
+export function createFreshBlockCursor(
+  blockIndex: number,
+  liveStatus: LaneLiveStatus = 'ACTIVE'
+): LaneLiveCursor {
+  return {
+    liveStatus,
+    currentBlockIndex: Math.max(0, blockIndex),
+    currentRound: 1,
+    currentMovementIndex: 0,
+    currentReps: 0,
+    noRepCount: 0,
+    currentWeight: null,
+    lastTiebreakSeconds: null,
+    finishTimeSeconds: null,
+  };
+}
+
+/**
+ * Switches between workout blocks (1A -> 1B -> 1C) while isolating per-block live progress:
+ * persists the current block's snapshot and either restores the target block's saved snapshot
+ * or initializes a clean zeroed cursor for the target block (AUD-3 / E2E-5).
+ */
+export function switchBlockCursor(
+  workout: WorkoutResponse | null | undefined,
+  currentCursor: LaneLiveCursor,
+  targetBlockIndex: number,
+  blockSnapshots: Record<number, LaneLiveCursor>,
+  defaultStatus: LaneLiveStatus = 'ACTIVE'
+): { nextCursor: LaneLiveCursor; blockSnapshots: Record<number, LaneLiveCursor> } {
+  const blocks = sortBlocks(workout);
+  const safeTargetIdx =
+    blocks.length > 0 ? Math.max(0, Math.min(targetBlockIndex, blocks.length - 1)) : Math.max(0, targetBlockIndex);
+  const nextSnapshots: Record<number, LaneLiveCursor> = { ...blockSnapshots };
+
+  const currentBlock = blocks[currentCursor.currentBlockIndex];
+  if (currentBlock) {
+    nextSnapshots[currentBlock.id] = currentCursor;
+  }
+
+  const targetBlock = blocks[safeTargetIdx];
+  if (targetBlock && nextSnapshots[targetBlock.id]) {
+    const restored: LaneLiveCursor = {
+      ...nextSnapshots[targetBlock.id],
+      currentBlockIndex: safeTargetIdx,
+    };
+    return { nextCursor: restored, blockSnapshots: nextSnapshots };
+  }
+
+  const inheritedTerminal =
+    currentCursor.liveStatus === 'DNS' || currentCursor.liveStatus === 'DNF'
+      ? currentCursor.liveStatus
+      : defaultStatus;
+  const fresh = createFreshBlockCursor(safeTargetIdx, inheritedTerminal);
+  if (targetBlock) {
+    nextSnapshots[targetBlock.id] = fresh;
+  }
+  return { nextCursor: fresh, blockSnapshots: nextSnapshots };
 }
 
 export function formatMovementLine(m: WorkoutMovementResponse): string {

@@ -3,6 +3,7 @@ import {
   applyRepDelta,
   computeGuidedSnapshot,
   reduceLaneCursor,
+  switchBlockCursor,
   type LaneLiveCursor,
   type LiveCursorHistoryState,
 } from './workoutEngine';
@@ -162,5 +163,48 @@ describe('workoutEngine', () => {
     expect(state.cursor.currentReps).toBe(7);
     state = reduceLaneCursor(state, { type: 'UNDO' }).state;
     expect(state.cursor.currentReps).toBe(6);
+  });
+
+  it('isolates per-block progress when switching multi-block workouts and restores prior blocks (AUD-3, E2E-5)', () => {
+    const multiBlockWorkout: WorkoutResponse = {
+      ...AMRAP_WORKOUT,
+      id: 12,
+      name: 'Multi Block WOD',
+      blocks: [
+        AMRAP_WORKOUT.blocks[0], // id 100 (1A AMRAP)
+        { ...FOR_TIME_WORKOUT.blocks[0], id: 102, orderIndex: 1, scoreLabel: '1B', targetTotalReps: 60 },
+      ],
+    };
+
+    const cursor1A = baseCursor({
+      currentBlockIndex: 0,
+      currentReps: 90,
+      noRepCount: 2,
+      lastTiebreakSeconds: 125.5,
+      liveStatus: 'ACTIVE',
+    });
+
+    // Switch 1A -> 1B: 1B starts completely clean (0 reps, not 90/60 Target Complete)
+    const to1B = switchBlockCursor(multiBlockWorkout, cursor1A, 1, {}, 'ACTIVE');
+    expect(to1B.nextCursor.currentBlockIndex).toBe(1);
+    expect(to1B.nextCursor.currentReps).toBe(0);
+    expect(to1B.nextCursor.noRepCount).toBe(0);
+    expect(to1B.nextCursor.lastTiebreakSeconds).toBeNull();
+    expect(to1B.blockSnapshots[100]?.currentReps).toBe(90);
+
+    const snap1B = computeGuidedSnapshot(multiBlockWorkout, to1B.nextCursor);
+    expect(snap1B.blockCompleted).toBe(false);
+
+    // Count 15 reps in 1B, then switch back to 1A -> restores 90 reps cleanly
+    const after1BReps = applyRepDelta(multiBlockWorkout, to1B.nextCursor, 15, true).nextCursor;
+    const backTo1A = switchBlockCursor(multiBlockWorkout, after1BReps, 0, to1B.blockSnapshots, 'ACTIVE');
+    expect(backTo1A.nextCursor.currentBlockIndex).toBe(0);
+    expect(backTo1A.nextCursor.currentReps).toBe(90);
+    expect(backTo1A.nextCursor.lastTiebreakSeconds).toBe(125.5);
+    expect(backTo1A.blockSnapshots[102]?.currentReps).toBe(15);
+
+    // Switching back to 1B restores 15 reps
+    const backTo1B = switchBlockCursor(multiBlockWorkout, backTo1A.nextCursor, 1, backTo1A.blockSnapshots, 'ACTIVE');
+    expect(backTo1B.nextCursor.currentReps).toBe(15);
   });
 });

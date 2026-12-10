@@ -17,6 +17,8 @@ import {
   computeGuidedSnapshot,
   formatMovementLine,
   reduceLaneCursor,
+  sortBlocks,
+  switchBlockCursor,
   type LaneLiveCursor,
   type LiveCursorAction,
 } from '../lib/workoutEngine';
@@ -41,6 +43,7 @@ interface JudgeLaneViewProps {
   lane: HeatLaneResponse;
   workout: WorkoutResponse | null;
   cursor: LaneLiveCursor;
+  blockCursors: Record<number, LaneLiveCursor>;
   clockOffsetMs: number;
   prefs: TerminalPreferences;
   isOnline: boolean;
@@ -62,6 +65,7 @@ export function JudgeLaneView({
   lane,
   workout,
   cursor,
+  blockCursors,
   clockOffsetMs,
   prefs,
   isOnline,
@@ -93,10 +97,19 @@ export function JudgeLaneView({
   const prevPropCursorRef = useRef<LaneLiveCursor>(cursor);
   const cursorRef = useRef<LaneLiveCursor>(cursor);
   const undoStackRef = useRef<LaneLiveCursor[]>(undoStack);
+  const blockCursorsRef = useRef<Record<number, LaneLiveCursor>>(blockCursors);
   if (prevPropCursorRef.current !== cursor) {
     prevPropCursorRef.current = cursor;
     cursorRef.current = cursor;
   }
+  useEffect(() => {
+    blockCursorsRef.current = { ...blockCursors, ...blockCursorsRef.current };
+    const activeBlocks = sortBlocks(workout);
+    const activeBlk = activeBlocks[cursorRef.current.currentBlockIndex];
+    if (activeBlk) {
+      blockCursorsRef.current = { ...blockCursorsRef.current, [activeBlk.id]: cursorRef.current };
+    }
+  }, [blockCursors, workout]);
 
   // Sync weight input when switching lanes, blocks, or resetting heat
   useEffect(() => {
@@ -114,6 +127,7 @@ export function JudgeLaneView({
     lastCountdownSecRef.current = null;
     if (isHeatScheduled && !localFallbackTimer) {
       undoStackRef.current = [];
+      blockCursorsRef.current = {};
       setUndoStack([]);
     }
   }, [heat.id, heat.timer.timerStartedAt, isHeatScheduled, cursor.currentBlockIndex, localFallbackTimer]);
@@ -188,6 +202,11 @@ export function JudgeLaneView({
     if (!result.changed) return result;
     cursorRef.current = result.state.cursor;
     undoStackRef.current = result.state.undoStack;
+    const sortedBlocks = sortBlocks(workout);
+    const curBlk = sortedBlocks[result.state.cursor.currentBlockIndex];
+    if (curBlk) {
+      blockCursorsRef.current = { ...blockCursorsRef.current, [curBlk.id]: result.state.cursor };
+    }
     setUndoStack(result.state.undoStack);
     onUpdateCursor(result.state.cursor, serverAllowsJudging);
     return result;
@@ -510,14 +529,18 @@ export function JudgeLaneView({
                   key={b.id}
                   type="button"
                   onClick={() => {
+                    if (idx === cursorRef.current.currentBlockIndex) return;
+                    const switched = switchBlockCursor(
+                      workout,
+                      cursorRef.current,
+                      idx,
+                      blockCursorsRef.current,
+                      judgingUnlocked ? 'ACTIVE' : 'WAITING'
+                    );
+                    blockCursorsRef.current = switched.blockSnapshots;
                     dispatchAction({
                       type: 'REPLACE_CURSOR',
-                      nextCursor: {
-                        ...cursorRef.current,
-                        currentBlockIndex: idx,
-                        currentRound: 1,
-                        currentMovementIndex: 0,
-                      },
+                      nextCursor: switched.nextCursor,
                     });
                   }}
                   class={`btn-tactile font-tabular h-9 rounded-md border px-3 text-xs font-bold ${
