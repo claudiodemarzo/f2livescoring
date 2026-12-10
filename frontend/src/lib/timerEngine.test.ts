@@ -5,6 +5,7 @@ import {
   formatClockMs,
   formatSeconds,
   parseNonNegativeDecimal,
+  parseNonNegativeInt,
   parseTimeInputToSeconds,
   projectHeatTimer,
 } from './timerEngine';
@@ -139,5 +140,16 @@ describe('timerEngine', () => {
         'Bad Request'
       )
     ).toBe('Validation failed (currentWeight: numeric value out of bounds)');
+
+    // AUD2-8: strict 32-bit integer validation for reps/penalties/no-reps
+    expect(parseNonNegativeInt('0')).toBe(0);
+    expect(parseNonNegativeInt('1050')).toBe(1050);
+    expect(parseNonNegativeInt('2147483647')).toBe(2_147_483_647);
+    expect(parseNonNegativeInt('2147483648')).toBeNull();
+    expect(parseNonNegativeInt('3000000000')).toBeNull();
+    expect(parseNonNegativeInt('12.5')).toBeNull();
+    expect(parseNonNegativeInt('-5')).toBeNull();
+    expect(parseNonNegativeInt('')).toBeNull();
+    expect(parseNonNegativeInt('  ')).toBeNull();
   });
 });

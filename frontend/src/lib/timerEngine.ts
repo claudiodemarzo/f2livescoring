@@ -184,6 +184,20 @@ export function parseNonNegativeDecimal(
   return rounded;
 }
 
+export const JAVA_INT_MAX = 2_147_483_647;
+
+/**
+ * Strictly parses a non-negative 32-bit integer (rejecting blanks, decimals, negatives, and > Integer.MAX_VALUE)
+ * matching Java DTO Integer fields (AUD2-8).
+ */
+export function parseNonNegativeInt(raw: string, max = JAVA_INT_MAX): number | null {
+  const trimmed = raw.trim();
+  if (!trimmed || !/^\d+$/.test(trimmed)) return null;
+  const n = Number(trimmed);
+  if (!Number.isSafeInteger(n) || n < 0 || n > max) return null;
+  return n;
+}
+
 export function elapsedMsToSeconds(ms: number): number {
   return Math.round(Math.max(0, ms) / 10) / 100;
 }

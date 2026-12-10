@@ -6,6 +6,7 @@ import { enqueueScoreSubmission, recordLocalReceipt, removeOutboxItem } from '..
 import {
   formatSeconds,
   parseNonNegativeDecimal,
+  parseNonNegativeInt,
   parseTimeInputToSeconds,
 } from '../lib/timerEngine';
 import {
@@ -301,12 +302,21 @@ export function ScorecardView({
           if (timeSeconds == null) {
             return t(locale, 'invalidTime');
           }
-        }
-        if (draft.repsText.trim()) {
-          reps = Math.max(0, parseInt(draft.repsText, 10) || 0);
+          if (draft.repsText.trim()) {
+            const parsedReps = parseNonNegativeInt(draft.repsText);
+            if (parsedReps == null) return t(locale, 'invalidReps');
+            reps = parsedReps;
+          }
+        } else {
+          // TIME + CAPPED requires a valid integer rep count so backend computes CAP + remaining (AUD2-8)
+          const parsedReps = parseNonNegativeInt(draft.repsText);
+          if (parsedReps == null) return t(locale, 'invalidReps');
+          reps = parsedReps;
         }
       } else if (scoreType === 'REPS') {
-        reps = Math.max(0, parseInt(draft.repsText || '0', 10) || 0);
+        const parsedReps = parseNonNegativeInt(draft.repsText);
+        if (parsedReps == null) return t(locale, 'invalidReps');
+        reps = parsedReps;
       } else {
         const num = parseNonNegativeDecimal(draft.numericText, 3, 9);
         if (num == null) {
@@ -314,7 +324,9 @@ export function ScorecardView({
         }
         numericValue = num;
         if (draft.repsText.trim()) {
-          reps = Math.max(0, parseInt(draft.repsText, 10) || 0);
+          const parsedReps = parseNonNegativeInt(draft.repsText);
+          if (parsedReps == null) return t(locale, 'invalidReps');
+          reps = parsedReps;
         }
       }
     }
@@ -327,6 +339,13 @@ export function ScorecardView({
       }
     }
 
+    let penaltyReps = 0;
+    if (draft.penaltyRepsText.trim()) {
+      const parsedPenReps = parseNonNegativeInt(draft.penaltyRepsText);
+      if (parsedPenReps == null) return t(locale, 'invalidPenaltyReps');
+      penaltyReps = parsedPenReps;
+    }
+
     let penaltySeconds = 0;
     if (draft.penaltySecondsText.trim()) {
       const parsedPenSec = parseNonNegativeDecimal(draft.penaltySecondsText, 3, 7);
@@ -334,6 +353,13 @@ export function ScorecardView({
         return t(locale, 'invalidPenaltySeconds');
       }
       penaltySeconds = parsedPenSec;
+    }
+
+    let noRepCount = 0;
+    if (draft.noRepText.trim()) {
+      const parsedNoReps = parseNonNegativeInt(draft.noRepText);
+      if (parsedNoReps == null) return t(locale, 'invalidNoRepCount');
+      noRepCount = parsedNoReps;
     }
 
     return {
@@ -346,16 +372,16 @@ export function ScorecardView({
       reps,
       numericValue,
       tiebreakSeconds,
-      penaltyReps: Math.max(0, parseInt(draft.penaltyRepsText || '0', 10) || 0),
+      penaltyReps,
       penaltySeconds,
-      noRepCount: Math.max(0, parseInt(draft.noRepText || '0', 10) || 0),
+      noRepCount,
       athletePin: pinOverride && pinOverride.trim() ? pinOverride.trim() : undefined,
       notes: draft.notes.trim() || undefined,
     };
   }
 
   async function submitWithPin(pin: string | null) {
-    if (isScoreLockedForRole) return;
+    if (submitting || isScoreLockedForRole) return;
     setErrorMsg(null);
     setPinError(null);
     const built = buildPayload(pin);
