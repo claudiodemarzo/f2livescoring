@@ -3,6 +3,7 @@ import { ApiError } from './api';
 import { clearMemoryForTests } from './idb';
 import {
   buildBackupExportJson,
+  enqueueJudgeNote,
   enqueueLiveUpdate,
   enqueueScoreSubmission,
   flushOutbox,
@@ -123,5 +124,88 @@ describe('syncEngine', () => {
     expect(merged?.workouts).toHaveLength(1);
     expect(merged?.eventConfig?.name).toBe('Milano Throwdown');
     expect(merged?.lastSyncedAt).toBe(updatedSyncedAt);
+  });
+
+  it('serializes concurrent flushOutbox calls to prevent duplicate judge notes and 409 score collisions (AUD-4)', async () => {
+    await enqueueJudgeNote('Note 1', { message: 'Check barbell', pinned: false });
+
+    let releaseNote!: () => void;
+    const noteGate = new Promise<void>((r) => {
+      releaseNote = r;
+    });
+    const postJudgeNote = vi.fn().mockImplementation(async () => {
+      await noteGate;
+      return { id: 1, message: 'Check barbell', pinned: false, authorName: 'J01', createdAt: '2026-12-09T10:00:00Z' };
+    });
+
+    const mockApi = {
+      updateLaneLive: vi.fn(),
+      submitScore: vi.fn(),
+      postJudgeNote,
+    };
+
+    const p1 = flushOutbox(mockApi);
+    const p2 = flushOutbox(mockApi);
+    releaseNote();
+    const [r1, r2] = await Promise.all([p1, p2]);
+
+    expect(postJudgeNote).toHaveBeenCalledTimes(1);
+    expect(r1.syncedCount).toBe(1);
+    expect(r2.syncedCount).toBe(1);
+    expect(await listOutbox()).toHaveLength(0);
+  });
+
+  it('preserves newer snapshots enqueued while an earlier flush HTTP call is in flight (AUD-4)', async () => {
+    await enqueueLiveUpdate(5, 1, 'H1 L1', { currentReps: 50, liveStatus: 'ACTIVE' });
+
+    let resolveFirst!: (val: unknown) => void;
+    let rejectSecond!: (err: unknown) => void;
+    const mockApi = {
+      updateLaneLive: vi
+        .fn()
+        .mockImplementationOnce(
+          () =>
+            new Promise((r) => {
+              resolveFirst = r;
+            })
+        )
+        .mockImplementationOnce(
+          () =>
+            new Promise((_r, rej) => {
+              rejectSecond = rej;
+            })
+        ),
+      submitScore: vi.fn(),
+      postJudgeNote: vi.fn(),
+    };
+
+    // Start flush for reps=50; while in flight, enqueue newer reps=55
+    const flush1 = flushOutbox(mockApi);
+    await Promise.resolve();
+    await enqueueLiveUpdate(5, 1, 'H1 L1', { currentReps: 55, liveStatus: 'ACTIVE' });
+    resolveFirst({ id: 5, lanes: [] });
+    await flush1;
+
+    // 2xx for stale 50 must NOT delete newer 55
+    const afterSuccess = await listOutbox();
+    expect(afterSuccess).toHaveLength(1);
+    if (afterSuccess[0].kind === 'LIVE_UPDATE') {
+      expect(afterSuccess[0].payload.currentReps).toBe(55);
+    }
+
+    // Start flush for reps=55; while in flight, enqueue newer reps=60, then fail 55 with 409
+    const flush2 = flushOutbox(mockApi);
+    await Promise.resolve();
+    await enqueueLiveUpdate(5, 1, 'H1 L1', { currentReps: 60, liveStatus: 'ACTIVE' });
+    rejectSecond(new ApiError('Conflict', 409, false));
+    await flush2;
+
+    // Error on stale 55 must NOT overwrite or conflict newer 60
+    const afterError = await listOutbox();
+    expect(afterError).toHaveLength(1);
+    expect(afterError[0].status).toBe('pending');
+    if (afterError[0].kind === 'LIVE_UPDATE') {
+      expect(afterError[0].payload.currentReps).toBe(60);
+    }
   });
 });

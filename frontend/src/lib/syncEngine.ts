@@ -23,6 +23,7 @@ export interface LiveUpdateOutboxItem {
   laneNumber: number;
   label: string;
   payload: LiveLaneUpdateRequest;
+  revision?: number;
   createdAt: string;
   updatedAt: string;
   attempts: number;
@@ -41,6 +42,7 @@ export interface SubmitScoreOutboxItem {
   scoreLabel: string;
   summaryText: string;
   payload: SubmitScoreRequest;
+  revision?: number;
   createdAt: string;
   updatedAt: string;
   attempts: number;
@@ -54,6 +56,7 @@ export interface JudgeNoteOutboxItem {
   kind: 'JUDGE_NOTE';
   label: string;
   payload: JudgeNoteRequest;
+  revision?: number;
   createdAt: string;
   updatedAt: string;
   attempts: number;
@@ -87,6 +90,29 @@ export interface LocalReceiptRecord {
 
 const CACHE_KEY_BUNDLE = 'cache:event-bundle';
 const CACHE_KEY_RECEIPTS = 'cache:local-receipts';
+
+let revisionSeq = 0;
+function nextRevision(existing?: OutboxItem): number {
+  const prev = typeof existing?.revision === 'number' ? existing.revision : 0;
+  revisionSeq = Math.max(revisionSeq + 1, prev + 1, Date.now());
+  return revisionSeq;
+}
+
+// Per-key serialization chain prevents out-of-order IDB overwrites during rapid taps or in-flight flush
+const keyLocks = new Map<string, Promise<unknown>>();
+function withOutboxKeyLock<T>(key: string, fn: () => Promise<T>): Promise<T> {
+  const prev = keyLocks.get(key) ?? Promise.resolve();
+  const next = prev.catch(() => {}).then(fn);
+  const tracked = next.finally(() => {
+    if (keyLocks.get(key) === tracked) {
+      keyLocks.delete(key);
+    }
+  });
+  keyLocks.set(key, tracked);
+  return next;
+}
+
+let activeFlush: Promise<FlushResult> | null = null;
 
 export async function loadCachedBundle(): Promise<CachedEventBundle> {
   const bundle = await kvGet<CachedEventBundle>(CACHE_KEY_BUNDLE);
@@ -164,24 +190,27 @@ export async function enqueueLiveUpdate(
   payload: LiveLaneUpdateRequest
 ): Promise<LiveUpdateOutboxItem> {
   const key = `live:${heatId}:${laneNumber}`;
-  const now = new Date().toISOString();
-  const existing = (await outboxGetAll<OutboxItem>()).find((i) => i.key === key);
-  const item: LiveUpdateOutboxItem = {
-    key,
-    kind: 'LIVE_UPDATE',
-    heatId,
-    laneNumber,
-    label,
-    payload,
-    createdAt: existing?.createdAt ?? now,
-    updatedAt: now,
-    attempts: 0,
-    status: 'pending',
-    lastError: null,
-    lastHttpStatus: null,
-  };
-  await outboxPut(item);
-  return item;
+  return withOutboxKeyLock(key, async () => {
+    const now = new Date().toISOString();
+    const existing = (await outboxGetAll<OutboxItem>()).find((i) => i.key === key);
+    const item: LiveUpdateOutboxItem = {
+      key,
+      kind: 'LIVE_UPDATE',
+      heatId,
+      laneNumber,
+      label,
+      payload,
+      revision: nextRevision(existing),
+      createdAt: existing?.createdAt ?? now,
+      updatedAt: now,
+      attempts: 0,
+      status: 'pending',
+      lastError: null,
+      lastHttpStatus: null,
+    };
+    await outboxPut(item);
+    return item;
+  });
 }
 
 export async function enqueueScoreSubmission(args: {
@@ -194,56 +223,63 @@ export async function enqueueScoreSubmission(args: {
   payload: SubmitScoreRequest;
 }): Promise<SubmitScoreOutboxItem> {
   const key = `score:${args.payload.participantId}:${args.payload.workoutBlockId}`;
-  const now = new Date().toISOString();
-  const item: SubmitScoreOutboxItem = {
-    key,
-    kind: 'SUBMIT_SCORE',
-    heatId: args.heatId,
-    laneNumber: args.laneNumber,
-    participantName: args.participantName,
-    workoutName: args.workoutName,
-    scoreLabel: args.scoreLabel,
-    summaryText: args.summaryText,
-    payload: args.payload,
-    createdAt: now,
-    updatedAt: now,
-    attempts: 0,
-    status: 'pending',
-    lastError: null,
-    lastHttpStatus: null,
-  };
-  await outboxPut(item);
+  return withOutboxKeyLock(key, async () => {
+    const now = new Date().toISOString();
+    const existing = (await outboxGetAll<OutboxItem>()).find((i) => i.key === key);
+    const item: SubmitScoreOutboxItem = {
+      key,
+      kind: 'SUBMIT_SCORE',
+      heatId: args.heatId,
+      laneNumber: args.laneNumber,
+      participantName: args.participantName,
+      workoutName: args.workoutName,
+      scoreLabel: args.scoreLabel,
+      summaryText: args.summaryText,
+      payload: args.payload,
+      revision: nextRevision(existing),
+      createdAt: existing?.createdAt ?? now,
+      updatedAt: now,
+      attempts: 0,
+      status: 'pending',
+      lastError: null,
+      lastHttpStatus: null,
+    };
+    await outboxPut(item);
 
-  const { athletePin, ...safePayload } = args.payload;
-  await recordLocalReceipt({
-    synced: false,
-    participantName: args.participantName,
-    workoutName: args.workoutName,
-    scoreLabel: args.scoreLabel,
-    summaryText: args.summaryText,
-    payload: { ...safePayload, hadAthletePin: Boolean(athletePin && athletePin.trim()) },
+    const { athletePin, ...safePayload } = args.payload;
+    await recordLocalReceipt({
+      synced: false,
+      participantName: args.participantName,
+      workoutName: args.workoutName,
+      scoreLabel: args.scoreLabel,
+      summaryText: args.summaryText,
+      payload: { ...safePayload, hadAthletePin: Boolean(athletePin && athletePin.trim()) },
+    });
+
+    return item;
   });
-
-  return item;
 }
 
 export async function enqueueJudgeNote(label: string, payload: JudgeNoteRequest): Promise<JudgeNoteOutboxItem> {
   const now = new Date().toISOString();
   const key = `note:${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-  const item: JudgeNoteOutboxItem = {
-    key,
-    kind: 'JUDGE_NOTE',
-    label,
-    payload,
-    createdAt: now,
-    updatedAt: now,
-    attempts: 0,
-    status: 'pending',
-    lastError: null,
-    lastHttpStatus: null,
-  };
-  await outboxPut(item);
-  return item;
+  return withOutboxKeyLock(key, async () => {
+    const item: JudgeNoteOutboxItem = {
+      key,
+      kind: 'JUDGE_NOTE',
+      label,
+      payload,
+      revision: nextRevision(),
+      createdAt: now,
+      updatedAt: now,
+      attempts: 0,
+      status: 'pending',
+      lastError: null,
+      lastHttpStatus: null,
+    };
+    await outboxPut(item);
+    return item;
+  });
 }
 
 export async function listOutbox(): Promise<OutboxItem[]> {
@@ -252,36 +288,44 @@ export async function listOutbox(): Promise<OutboxItem[]> {
 }
 
 export async function removeOutboxItem(key: string): Promise<void> {
-  await outboxDelete(key);
+  await withOutboxKeyLock(key, async () => {
+    await outboxDelete(key);
+  });
 }
 
 export async function updateQueuedScorePinAndRetry(key: string, newPin: string | null): Promise<void> {
-  const all = await outboxGetAll<OutboxItem>();
-  const item = all.find((i) => i.key === key);
-  if (!item || item.kind !== 'SUBMIT_SCORE') return;
-  await outboxPut<SubmitScoreOutboxItem>({
-    ...item,
-    payload: {
-      ...item.payload,
-      athletePin: newPin && newPin.trim() ? newPin.trim() : undefined,
-    },
-    status: 'pending',
-    lastError: null,
-    lastHttpStatus: null,
-    updatedAt: new Date().toISOString(),
+  await withOutboxKeyLock(key, async () => {
+    const all = await outboxGetAll<OutboxItem>();
+    const item = all.find((i) => i.key === key);
+    if (!item || item.kind !== 'SUBMIT_SCORE') return;
+    await outboxPut<SubmitScoreOutboxItem>({
+      ...item,
+      payload: {
+        ...item.payload,
+        athletePin: newPin && newPin.trim() ? newPin.trim() : undefined,
+      },
+      revision: nextRevision(item),
+      status: 'pending',
+      lastError: null,
+      lastHttpStatus: null,
+      updatedAt: new Date().toISOString(),
+    });
   });
 }
 
 export async function markOutboxItemPending(key: string): Promise<void> {
-  const all = await outboxGetAll<OutboxItem>();
-  const item = all.find((i) => i.key === key);
-  if (!item) return;
-  await outboxPut({
-    ...item,
-    status: 'pending',
-    lastError: null,
-    lastHttpStatus: null,
-    updatedAt: new Date().toISOString(),
+  await withOutboxKeyLock(key, async () => {
+    const all = await outboxGetAll<OutboxItem>();
+    const item = all.find((i) => i.key === key);
+    if (!item) return;
+    await outboxPut({
+      ...item,
+      revision: nextRevision(item),
+      status: 'pending',
+      lastError: null,
+      lastHttpStatus: null,
+      updatedAt: new Date().toISOString(),
+    });
   });
 }
 
@@ -300,7 +344,22 @@ export interface FlushResult {
  * - Network error / 5xx: stops flush early and keeps items pending for next reconnect.
  * - 400 / 403 / 404 / 409: isolates item as 'conflict' with server reason so other items still sync.
  */
-export async function flushOutbox(
+export function flushOutbox(
+  api: Pick<F2ApiClient, 'updateLaneLive' | 'submitScore' | 'postJudgeNote'>
+): Promise<FlushResult> {
+  if (activeFlush) {
+    return activeFlush;
+  }
+  const run = flushOutboxInternal(api).finally(() => {
+    if (activeFlush === run) {
+      activeFlush = null;
+    }
+  });
+  activeFlush = run;
+  return run;
+}
+
+async function flushOutboxInternal(
   api: Pick<F2ApiClient, 'updateLaneLive' | 'submitScore' | 'postJudgeNote'>
 ): Promise<FlushResult> {
   const items = await listOutbox();
@@ -315,6 +374,7 @@ export async function flushOutbox(
 
   for (const item of sorted) {
     if (item.status === 'conflict') continue;
+    const expectedRev = item.revision;
 
     try {
       if (item.kind === 'LIVE_UPDATE') {
@@ -336,29 +396,43 @@ export async function flushOutbox(
         const note = await api.postJudgeNote(item.payload);
         postedNotes.push(note);
       }
-      await outboxDelete(item.key);
+      // Only remove if no newer snapshot superseded this key while HTTP was in flight (AUD-4)
+      await withOutboxKeyLock(item.key, async () => {
+        const current = (await outboxGetAll<OutboxItem>()).find((i) => i.key === item.key);
+        if (current && current.revision === expectedRev) {
+          await outboxDelete(item.key);
+        }
+      });
       syncedCount++;
     } catch (err) {
       if (err instanceof ApiError) {
         if (err.isNetworkError || err.status >= 500 || err.status === 429) {
-          await outboxPut({
-            ...item,
-            attempts: item.attempts + 1,
-            lastError: err.message,
-            lastHttpStatus: err.status || null,
-            updatedAt: new Date().toISOString(),
+          await withOutboxKeyLock(item.key, async () => {
+            const current = (await outboxGetAll<OutboxItem>()).find((i) => i.key === item.key);
+            if (!current || current.revision !== expectedRev) return;
+            await outboxPut({
+              ...current,
+              attempts: current.attempts + 1,
+              lastError: err.message,
+              lastHttpStatus: err.status || null,
+              updatedAt: new Date().toISOString(),
+            });
           });
           // Network/server unreachable: stop trying remaining items this cycle
           break;
         }
         // Client/business conflict (e.g., 403 wrong athlete PIN, 409 locked score or heat not active)
-        await outboxPut({
-          ...item,
-          attempts: item.attempts + 1,
-          status: 'conflict',
-          lastError: err.message,
-          lastHttpStatus: err.status,
-          updatedAt: new Date().toISOString(),
+        await withOutboxKeyLock(item.key, async () => {
+          const current = (await outboxGetAll<OutboxItem>()).find((i) => i.key === item.key);
+          if (!current || current.revision !== expectedRev) return;
+          await outboxPut({
+            ...current,
+            attempts: current.attempts + 1,
+            status: 'conflict',
+            lastError: err.message,
+            lastHttpStatus: err.status,
+            updatedAt: new Date().toISOString(),
+          });
         });
       } else {
         break;

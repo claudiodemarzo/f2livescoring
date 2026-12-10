@@ -2,7 +2,7 @@ import { useEffect, useMemo, useState } from 'preact/hooks';
 import { ApiError, type F2ApiClient } from '../lib/api';
 import { t, type Locale } from '../lib/i18n';
 import type { SessionConfig } from '../lib/session';
-import { enqueueScoreSubmission, recordLocalReceipt } from '../lib/syncEngine';
+import { enqueueScoreSubmission, recordLocalReceipt, removeOutboxItem } from '../lib/syncEngine';
 import { formatSeconds, parseTimeInputToSeconds } from '../lib/timerEngine';
 import {
   resolveBlockScoreType,
@@ -304,6 +304,7 @@ export function ScorecardView({
         throw new ApiError('Offline', 0, true);
       }
       const saved = await api.submitScore(built);
+      await removeOutboxItem(`score:${built.participantId}:${built.workoutBlockId}`);
       setExistingByBlock((prev) => ({ ...prev, [activeBlock.id]: saved }));
       const { athletePin: _pin, ...safePayload } = built;
       await recordLocalReceipt({

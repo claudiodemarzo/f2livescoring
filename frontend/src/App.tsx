@@ -162,6 +162,8 @@ export function App() {
   const stompRef = useRef<F2StompManager | null>(null);
   const outboxRef = useRef<OutboxItem[]>(outbox);
   outboxRef.current = outbox;
+  const syncingOutboxRef = useRef(false);
+  const pendingFlushRef = useRef(false);
 
   const api = useMemo(
     () =>
@@ -357,36 +359,51 @@ export function App() {
     }
   }, [api]);
 
-  // Drain offline outbox queue
+  // Drain offline outbox queue (serialized with ref mutex to prevent concurrent duplicate flushes)
   const runOutboxFlush = useCallback(async () => {
-    if (!api || syncingOutbox) return;
-    const currentQueue = await listOutbox();
-    if (!currentQueue.some((i) => i.status === 'pending')) {
-      setOutbox(currentQueue);
+    if (!api) return;
+    if (syncingOutboxRef.current) {
+      pendingFlushRef.current = true;
       return;
     }
-    setSyncingOutbox(true);
+    syncingOutboxRef.current = true;
     try {
-      const res = await flushOutbox(api);
-      for (const h of res.updatedHeats) {
-        mergeHeatFromServer(h);
-      }
-      if (res.postedNotes.length > 0) {
-        setJudgeNotes((prev) => {
-          const ids = new Set(prev.map((n) => n.id));
-          return [...res.postedNotes.filter((n) => !ids.has(n.id)), ...prev];
-        });
-      }
-      const [updatedQueue, updatedReceipts] = await Promise.all([
-        listOutbox(),
-        loadLocalReceipts(),
-      ]);
-      setOutbox(updatedQueue);
-      setReceipts(updatedReceipts);
+      do {
+        pendingFlushRef.current = false;
+        const currentQueue = await listOutbox();
+        if (!currentQueue.some((i) => i.status === 'pending')) {
+          setOutbox(currentQueue);
+          break;
+        }
+        setSyncingOutbox(true);
+        const res = await flushOutbox(api);
+        for (const h of res.updatedHeats) {
+          mergeHeatFromServer(h);
+        }
+        if (res.postedNotes.length > 0) {
+          setJudgeNotes((prev) => {
+            const ids = new Set(prev.map((n) => n.id));
+            return [...res.postedNotes.filter((n) => !ids.has(n.id)), ...prev];
+          });
+        }
+        const [updatedQueue, updatedReceipts] = await Promise.all([
+          listOutbox(),
+          loadLocalReceipts(),
+        ]);
+        setOutbox(updatedQueue);
+        setReceipts(updatedReceipts);
+        if (res.syncedCount === 0) break;
+      } while (pendingFlushRef.current);
     } finally {
+      syncingOutboxRef.current = false;
       setSyncingOutbox(false);
     }
-  }, [api, mergeHeatFromServer, syncingOutbox]);
+  }, [api, mergeHeatFromServer]);
+
+  const runOutboxFlushRef = useRef(runOutboxFlush);
+  runOutboxFlushRef.current = runOutboxFlush;
+  const mergeHeatFromServerRef = useRef(mergeHeatFromServer);
+  mergeHeatFromServerRef.current = mergeHeatFromServer;
 
   // Connect STOMP + initial prefetch when session becomes active
   useEffect(() => {
@@ -400,11 +417,11 @@ export function App() {
       onStatusChange: (st) => {
         setWsState(st);
         if (st === 'connected') {
-          runOutboxFlush();
+          runOutboxFlushRef.current();
         }
       },
       onHeatUpdate: (heat) => {
-        mergeHeatFromServer(heat);
+        mergeHeatFromServerRef.current(heat);
       },
       onJudgeNote: (note) => {
         setJudgeNotes((prev) => (prev.some((n) => n.id === note.id) ? prev : [note, ...prev]));
@@ -579,7 +596,13 @@ export function App() {
         isBrowserOnline &&
         stompRef.current?.publishLaneUpdate(activeHeat.id, activeLane.laneNumber, payload);
 
-      if (!sentWs) {
+      const liveOutboxKey = `live:${activeHeat.id}:${activeLane.laneNumber}`;
+      if (sentWs) {
+        if (outboxRef.current.some((i) => i.key === liveOutboxKey)) {
+          await removeOutboxItem(liveOutboxKey);
+          setOutbox(await listOutbox());
+        }
+      } else {
         const label = `H${activeHeat.heatNumber} · L${activeLane.laneNumber} (${activeLane.participantName || ''})`;
         await enqueueLiveUpdate(activeHeat.id, activeLane.laneNumber, label, payload);
         setOutbox(await listOutbox());
