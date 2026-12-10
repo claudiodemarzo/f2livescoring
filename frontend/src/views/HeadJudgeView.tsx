@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'preact/hooks'
 import { ApiError, type F2ApiClient } from '../lib/api';
 import { t, type Locale } from '../lib/i18n';
 import { formatClockMs, formatSeconds, projectHeatTimer } from '../lib/timerEngine';
-import { sortBlocks, unitToShortLabel } from '../lib/workoutEngine';
+import { resolveWorkoutWeightUnit, sortBlocks } from '../lib/workoutEngine';
 import type { HeatResponse, ScoreResponse, WorkoutResponse } from '../types/api';
 import { NativeDialog } from '../components/NativeDialog';
 import {
@@ -494,16 +494,9 @@ export function HeadJudgeView({
                     {lane.finishTimeSeconds != null
                       ? `FIN ${formatSeconds(lane.finishTimeSeconds, true)}`
                       : lane.currentWeight != null
-                        ? `${lane.currentWeight} ${unitToShortLabel(
-                            (
-                              sortedWorkoutBlocks[
-                                Math.max(
-                                  0,
-                                  Math.min(lane.currentBlockIndex, sortedWorkoutBlocks.length - 1)
-                                )
-                              ] ?? sortedWorkoutBlocks[0]
-                            )?.movements?.[0]?.unit,
-                            'WEIGHT'
+                        ? `${lane.currentWeight} ${resolveWorkoutWeightUnit(
+                            workout,
+                            lane.currentBlockIndex
                           )}`
                         : lane.liveStatus}
                   </span>

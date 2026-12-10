@@ -68,6 +68,47 @@ export function unitToShortLabel(unit: Unit | null | undefined, scoreType: Score
   }
 }
 
+/**
+ * Resolves the weight unit ('kg' or 'lb') for displaying lane.currentWeight on multi-block
+ * workouts where the active block may be a non-weight block (e.g. 1C AMRAP REPS carrying
+ * sticky weight from 1B FOR_WEIGHT) (E2E3-3).
+ */
+export function resolveWorkoutWeightUnit(
+  workout: WorkoutResponse | null | undefined,
+  currentBlockIndex: number
+): string {
+  const blocks = sortBlocks(workout);
+  if (blocks.length === 0) return 'kg';
+
+  const weightUnitOf = (block: WorkoutBlockResponse | undefined): string | null => {
+    if (!block) return null;
+    for (const m of sortMovements(block)) {
+      if (m.unit === 'KG') return 'kg';
+      if (m.unit === 'LB') return 'lb';
+    }
+    return null;
+  };
+
+  const activeBlock =
+    blocks[Math.max(0, Math.min(blocks.length - 1, currentBlockIndex))] ?? blocks[0];
+  const activeUnit = weightUnitOf(activeBlock);
+  if (activeUnit) return activeUnit;
+
+  for (const b of blocks) {
+    if (resolveBlockScoreType(b) === 'WEIGHT') {
+      const u = weightUnitOf(b);
+      if (u) return u;
+    }
+  }
+
+  for (const b of blocks) {
+    const u = weightUnitOf(b);
+    if (u) return u;
+  }
+
+  return 'kg';
+}
+
 export function sortBlocks(workout: WorkoutResponse | null | undefined): WorkoutBlockResponse[] {
   if (!workout?.blocks?.length) return [];
   return [...workout.blocks].sort((a, b) => a.orderIndex - b.orderIndex);

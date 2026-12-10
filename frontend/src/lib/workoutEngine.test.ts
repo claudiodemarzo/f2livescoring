@@ -4,6 +4,7 @@ import {
   computeGuidedSnapshot,
   reconcileServerLaneCursor,
   reduceLaneCursor,
+  resolveWorkoutWeightUnit,
   switchBlockCursor,
   type LaneLiveCursor,
   type LiveCursorHistoryState,
@@ -370,5 +371,47 @@ describe('workoutEngine', () => {
       { ...twoLiftSnaps, 302: baseCursor({ currentBlockIndex: 1, currentWeight: 100 }) }
     );
     expect(acceptedSameLift.currentWeight).toBe(100);
+  });
+
+  it('resolves kg/lb weight unit from workout WEIGHT block even when active block is REPS (E2E3-3)', () => {
+    const multiWorkoutKg: WorkoutResponse = {
+      ...AMRAP_WORKOUT,
+      blocks: [
+        { ...FOR_TIME_WORKOUT.blocks[0], id: 401, orderIndex: 0, scoreLabel: '1A' },
+        {
+          ...AMRAP_WORKOUT.blocks[0],
+          id: 402,
+          orderIndex: 1,
+          blockType: 'FOR_WEIGHT',
+          scoreType: 'WEIGHT',
+          scoreLabel: '1B',
+          movements: [{ ...AMRAP_WORKOUT.blocks[0].movements[0], unit: 'KG', movementName: 'Snatch' }],
+        },
+        {
+          ...AMRAP_WORKOUT.blocks[0],
+          id: 403,
+          orderIndex: 2,
+          blockType: 'AMRAP',
+          scoreType: 'REPS',
+          scoreLabel: '1C',
+          movements: [{ ...AMRAP_WORKOUT.blocks[0].movements[0], unit: 'REPS', movementName: 'Burpees' }],
+        },
+      ],
+    };
+    // Active block is 1C (unit REPS), must still resolve 'kg' from 1B FOR_WEIGHT
+    expect(resolveWorkoutWeightUnit(multiWorkoutKg, 2)).toBe('kg');
+
+    const multiWorkoutLb: WorkoutResponse = {
+      ...multiWorkoutKg,
+      blocks: multiWorkoutKg.blocks.map((b) =>
+        b.id === 402
+          ? { ...b, movements: [{ ...b.movements[0], unit: 'LB' }] }
+          : b
+      ),
+    };
+    expect(resolveWorkoutWeightUnit(multiWorkoutLb, 2)).toBe('lb');
+    // Workout with no weight blocks defaults cleanly to 'kg', never 'reps'
+    expect(resolveWorkoutWeightUnit(AMRAP_WORKOUT, 0)).toBe('kg');
+    expect(resolveWorkoutWeightUnit(null, 0)).toBe('kg');
   });
 });
