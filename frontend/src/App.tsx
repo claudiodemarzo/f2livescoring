@@ -177,6 +177,8 @@ export function App() {
   const authRequiredRef = useRef(authRequired);
   authRequiredRef.current = authRequired;
   const [sessionGen, setSessionGen] = useState(0);
+  const sessionGenRef = useRef(sessionGen);
+  sessionGenRef.current = sessionGen;
 
   // Drawers & dialogs
   const [notesOpen, setNotesOpen] = useState(false);
@@ -537,6 +539,7 @@ export function App() {
   // Full offline prefetch of event data
   const refreshAllData = useCallback(async () => {
     if (!api) return;
+    const reqGen = sessionGenRef.current;
     setRefreshing(true);
     try {
       const [cfgRes, arenasRes, workoutsRes, heatsRes, judgesRes, notesRes] =
@@ -548,6 +551,7 @@ export function App() {
           api.getJudges(true),
           api.getJudgeNotes(),
         ]);
+      if (sessionGenRef.current !== reqGen) return;
 
       const patch: Partial<Omit<CachedEventBundle, 'lastSyncedAt'>> = {};
 
@@ -614,7 +618,9 @@ export function App() {
         }
       }
     } finally {
-      setRefreshing(false);
+      if (sessionGenRef.current === reqGen) {
+        setRefreshing(false);
+      }
     }
   }, [api, promoteFallbackProgressForHeat, purgeResetHeatsState]);
 
@@ -809,17 +815,24 @@ export function App() {
   useEffect(() => {
     stompRef.current?.watchHeat(activeHeatId);
     if (activeHeatId != null && api && effectiveOnline) {
+      let cancelled = false;
+      const reqGen = sessionGenRef.current;
       api
         .getHeat(activeHeatId)
         .then((h) => {
+          if (cancelled || sessionGenRef.current !== reqGen) return;
           setServerReachable(true);
           mergeHeatFromServer(h);
         })
         .catch((err) => {
+          if (cancelled || sessionGenRef.current !== reqGen) return;
           if (err instanceof ApiError && err.isNetworkError) {
             setServerReachable(false);
           }
         });
+      return () => {
+        cancelled = true;
+      };
     }
   }, [activeHeatId, api, effectiveOnline, mergeHeatFromServer]);
 
@@ -1324,7 +1337,15 @@ export function App() {
         onInstallPwa={handleInstallPwa}
         onDisconnect={() => {
           clearSession();
+          sessionGenRef.current += 1;
+          setSessionGen((g) => g + 1);
           setSession(null);
+          setAuthRequired(false);
+          setUnreadNotes(0);
+          seenNoteIdsRef.current.clear();
+          localCursorsRef.current = {};
+          setLocalCursors({});
+          setLocalBlockCursors({});
           navigate({ name: 'login' }, true);
         }}
       />

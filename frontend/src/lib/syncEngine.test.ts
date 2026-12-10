@@ -13,6 +13,7 @@ import {
   loadCachedBundle,
   loadFallbackPromotionCandidates,
   loadLocalFallbackTimers,
+  loadLocalReceipts,
   mergeAndSaveCachedBundle,
   mergeHeatPreservingJudgeCodes,
   saveCachedBundle,
@@ -466,5 +467,52 @@ describe('syncEngine', () => {
       candidates.map((c) => c.cursor)
     );
     expect(afterGo.blocked).toBe(false);
+  });
+
+  it('does not overwrite local receipt as SYNCED if a newer score superseded the in-flight flush (AUD2-9)', async () => {
+    await enqueueScoreSubmission({
+      heatId: 1,
+      laneNumber: 1,
+      participantName: 'Athlete A',
+      workoutName: 'E1',
+      scoreLabel: '1A',
+      summaryText: '05:00',
+      payload: { participantId: 10, workoutBlockId: 20, outcome: 'COMPLETED', timeSeconds: 300 },
+    });
+
+    let resolveSubmit!: (val: unknown) => void;
+    const mockApi = {
+      updateLaneLive: vi.fn(),
+      submitScore: vi.fn().mockImplementationOnce(
+        () =>
+          new Promise((r) => {
+            resolveSubmit = r;
+          })
+      ),
+      postJudgeNote: vi.fn(),
+    };
+
+    const flushing = flushOutbox(mockApi);
+    await Promise.resolve();
+
+    // Judge submits a corrected newer score (04:30) while 05:00 is still in flight
+    await enqueueScoreSubmission({
+      heatId: 1,
+      laneNumber: 1,
+      participantName: 'Athlete A',
+      workoutName: 'E1',
+      scoreLabel: '1A',
+      summaryText: '04:30',
+      payload: { participantId: 10, workoutBlockId: 20, outcome: 'COMPLETED', timeSeconds: 270 },
+    });
+
+    resolveSubmit({ id: 1, formattedDisplay: '05:00' });
+    await flushing;
+
+    // Receipt must STILL reflect the newer unsynced 04:30 score (synced: false), not stale 05:00!
+    const receipts = await loadLocalReceipts();
+    expect(receipts).toHaveLength(1);
+    expect(receipts[0].summaryText).toBe('04:30');
+    expect(receipts[0].synced).toBe(false);
   });
 });

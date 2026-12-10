@@ -286,17 +286,19 @@ export function mergeHeatPreservingJudgeCodes(
 export async function recordLocalReceipt(
   receipt: Omit<LocalReceiptRecord, 'id' | 'savedAt'>
 ): Promise<LocalReceiptRecord[]> {
-  const existing = await loadLocalReceipts();
-  const id = `${receipt.payload.participantId}:${receipt.payload.workoutBlockId}`;
-  const next: LocalReceiptRecord = {
-    ...receipt,
-    id,
-    savedAt: new Date().toISOString(),
-  };
-  const filtered = existing.filter((r) => r.id !== id);
-  const updated = [next, ...filtered].slice(0, 200);
-  await kvSet(CACHE_KEY_RECEIPTS, updated);
-  return updated;
+  return withOutboxKeyLock(CACHE_KEY_RECEIPTS, async () => {
+    const existing = await loadLocalReceipts();
+    const id = `${receipt.payload.participantId}:${receipt.payload.workoutBlockId}`;
+    const next: LocalReceiptRecord = {
+      ...receipt,
+      id,
+      savedAt: new Date().toISOString(),
+    };
+    const filtered = existing.filter((r) => r.id !== id);
+    const updated = [next, ...filtered].slice(0, 200);
+    await kvSet(CACHE_KEY_RECEIPTS, updated);
+    return updated;
+  });
 }
 
 /**
@@ -499,32 +501,38 @@ async function flushOutboxInternal(
     const expectedRev = item.revision;
 
     try {
+      let submittedScore: ScoreResponse | null = null;
       if (item.kind === 'LIVE_UPDATE') {
         const heat = await api.updateLaneLive(item.heatId, item.laneNumber, item.payload);
         updatedHeats.push(heat);
       } else if (item.kind === 'SUBMIT_SCORE') {
         const score = await api.submitScore(item.payload);
         submittedScores.push(score);
+        submittedScore = score;
+      } else {
+        const note = await api.postJudgeNote(item.payload);
+        postedNotes.push(note);
+      }
+      // Only remove (and mark receipt synced) if no newer snapshot superseded this key while HTTP was in flight (AUD-4, AUD2-9)
+      let wasCurrent = false;
+      await withOutboxKeyLock(item.key, async () => {
+        const current = (await outboxGetAll<OutboxItem>()).find((i) => i.key === item.key);
+        if (current && current.revision === expectedRev) {
+          wasCurrent = true;
+          await outboxDelete(item.key);
+        }
+      });
+      if (wasCurrent && item.kind === 'SUBMIT_SCORE' && submittedScore) {
         const { athletePin, ...safePayload } = item.payload;
         await recordLocalReceipt({
           synced: true,
           participantName: item.participantName,
           workoutName: item.workoutName,
           scoreLabel: item.scoreLabel,
-          summaryText: score.formattedDisplay || item.summaryText,
+          summaryText: submittedScore.formattedDisplay || item.summaryText,
           payload: { ...safePayload, hadAthletePin: Boolean(athletePin && athletePin.trim()) },
         });
-      } else {
-        const note = await api.postJudgeNote(item.payload);
-        postedNotes.push(note);
       }
-      // Only remove if no newer snapshot superseded this key while HTTP was in flight (AUD-4)
-      await withOutboxKeyLock(item.key, async () => {
-        const current = (await outboxGetAll<OutboxItem>()).find((i) => i.key === item.key);
-        if (current && current.revision === expectedRev) {
-          await outboxDelete(item.key);
-        }
-      });
       syncedCount++;
     } catch (err) {
       if (err instanceof ApiError) {

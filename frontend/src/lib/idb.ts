@@ -5,6 +5,11 @@ const STORE_OUTBOX = 'outbox';
 
 const memoryKv = new Map<string, unknown>();
 const memoryOutbox = new Map<string, unknown>();
+// Track memory-only entries whose IDB write/delete failed (e.g. QuotaExceededError) so reads still see them (AUD2-9)
+const failedKvWrites = new Set<string>();
+const failedKvDeletes = new Set<string>();
+const failedOutboxWrites = new Set<string>();
+const failedOutboxDeletes = new Set<string>();
 
 let dbPromise: Promise<IDBDatabase | null> | null = null;
 
@@ -65,6 +70,10 @@ function handleTxException(err: unknown): void {
 }
 
 export async function kvGet<T>(key: string): Promise<T | null> {
+  if (failedKvDeletes.has(key)) return null;
+  if (failedKvWrites.has(key)) {
+    return (memoryKv.get(key) as T | undefined) ?? null;
+  }
   const db = await openDb();
   if (!db) {
     return (memoryKv.get(key) as T | undefined) ?? null;
@@ -85,17 +94,28 @@ export async function kvGet<T>(key: string): Promise<T | null> {
 
 export async function kvSet<T>(key: string, value: T): Promise<void> {
   memoryKv.set(key, value);
+  failedKvDeletes.delete(key);
   const db = await openDb();
   if (!db) return;
   return new Promise((resolve) => {
     try {
       const tx = db.transaction(STORE_KV, 'readwrite');
       tx.objectStore(STORE_KV).put(value, key);
-      tx.oncomplete = () => resolve();
-      tx.onerror = () => resolve();
-      tx.onabort = () => resolve();
+      tx.oncomplete = () => {
+        failedKvWrites.delete(key);
+        resolve();
+      };
+      tx.onerror = () => {
+        failedKvWrites.add(key);
+        resolve();
+      };
+      tx.onabort = () => {
+        failedKvWrites.add(key);
+        resolve();
+      };
     } catch (err) {
       handleTxException(err);
+      failedKvWrites.add(key);
       resolve();
     }
   });
@@ -103,20 +123,48 @@ export async function kvSet<T>(key: string, value: T): Promise<void> {
 
 export async function kvDelete(key: string): Promise<void> {
   memoryKv.delete(key);
+  failedKvWrites.delete(key);
   const db = await openDb();
   if (!db) return;
   return new Promise((resolve) => {
     try {
       const tx = db.transaction(STORE_KV, 'readwrite');
       tx.objectStore(STORE_KV).delete(key);
-      tx.oncomplete = () => resolve();
-      tx.onerror = () => resolve();
-      tx.onabort = () => resolve();
+      tx.oncomplete = () => {
+        failedKvDeletes.delete(key);
+        resolve();
+      };
+      tx.onerror = () => {
+        failedKvDeletes.add(key);
+        resolve();
+      };
+      tx.onabort = () => {
+        failedKvDeletes.add(key);
+        resolve();
+      };
     } catch (err) {
       handleTxException(err);
+      failedKvDeletes.add(key);
       resolve();
     }
   });
+}
+
+function mergeMemoryOutboxFallback<T extends { key: string }>(dbItems: T[]): T[] {
+  if (failedOutboxWrites.size === 0 && failedOutboxDeletes.size === 0) {
+    return dbItems;
+  }
+  const merged = new Map<string, T>();
+  for (const item of dbItems) {
+    if (!failedOutboxDeletes.has(item.key)) {
+      merged.set(item.key, item);
+    }
+  }
+  for (const key of failedOutboxWrites) {
+    const mem = memoryOutbox.get(key) as T | undefined;
+    if (mem) merged.set(key, mem);
+  }
+  return Array.from(merged.values());
 }
 
 export async function outboxGetAll<T extends { key: string }>(): Promise<T[]> {
@@ -128,7 +176,7 @@ export async function outboxGetAll<T extends { key: string }>(): Promise<T[]> {
     try {
       const tx = db.transaction(STORE_OUTBOX, 'readonly');
       const req = tx.objectStore(STORE_OUTBOX).getAll();
-      req.onsuccess = () => resolve((req.result as T[]) ?? []);
+      req.onsuccess = () => resolve(mergeMemoryOutboxFallback((req.result as T[]) ?? []));
       req.onerror = () => resolve(Array.from(memoryOutbox.values()) as T[]);
       tx.onabort = () => resolve(Array.from(memoryOutbox.values()) as T[]);
     } catch (err) {
@@ -140,17 +188,28 @@ export async function outboxGetAll<T extends { key: string }>(): Promise<T[]> {
 
 export async function outboxPut<T extends { key: string }>(item: T): Promise<void> {
   memoryOutbox.set(item.key, item);
+  failedOutboxDeletes.delete(item.key);
   const db = await openDb();
   if (!db) return;
   return new Promise((resolve) => {
     try {
       const tx = db.transaction(STORE_OUTBOX, 'readwrite');
       tx.objectStore(STORE_OUTBOX).put(item);
-      tx.oncomplete = () => resolve();
-      tx.onerror = () => resolve();
-      tx.onabort = () => resolve();
+      tx.oncomplete = () => {
+        failedOutboxWrites.delete(item.key);
+        resolve();
+      };
+      tx.onerror = () => {
+        failedOutboxWrites.add(item.key);
+        resolve();
+      };
+      tx.onabort = () => {
+        failedOutboxWrites.add(item.key);
+        resolve();
+      };
     } catch (err) {
       handleTxException(err);
+      failedOutboxWrites.add(item.key);
       resolve();
     }
   });
@@ -158,17 +217,28 @@ export async function outboxPut<T extends { key: string }>(item: T): Promise<voi
 
 export async function outboxDelete(key: string): Promise<void> {
   memoryOutbox.delete(key);
+  failedOutboxWrites.delete(key);
   const db = await openDb();
   if (!db) return;
   return new Promise((resolve) => {
     try {
       const tx = db.transaction(STORE_OUTBOX, 'readwrite');
       tx.objectStore(STORE_OUTBOX).delete(key);
-      tx.oncomplete = () => resolve();
-      tx.onerror = () => resolve();
-      tx.onabort = () => resolve();
+      tx.oncomplete = () => {
+        failedOutboxDeletes.delete(key);
+        resolve();
+      };
+      tx.onerror = () => {
+        failedOutboxDeletes.add(key);
+        resolve();
+      };
+      tx.onabort = () => {
+        failedOutboxDeletes.add(key);
+        resolve();
+      };
     } catch (err) {
       handleTxException(err);
+      failedOutboxDeletes.add(key);
       resolve();
     }
   });
@@ -177,5 +247,9 @@ export async function outboxDelete(key: string): Promise<void> {
 export async function clearMemoryForTests(): Promise<void> {
   memoryKv.clear();
   memoryOutbox.clear();
+  failedKvWrites.clear();
+  failedKvDeletes.clear();
+  failedOutboxWrites.clear();
+  failedOutboxDeletes.clear();
   dbPromise = null;
 }

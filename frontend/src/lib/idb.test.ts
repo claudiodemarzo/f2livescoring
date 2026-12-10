@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { clearMemoryForTests, kvGet, kvSet, outboxPut } from './idb';
+import { clearMemoryForTests, kvGet, kvSet, outboxGetAll, outboxPut } from './idb';
 
 describe('idb resilience (AUD-16)', () => {
   beforeEach(async () => {
@@ -99,5 +99,48 @@ describe('idb resilience (AUD-16)', () => {
     // 3rd call must reopen instead of reusing dead handle
     expect(await kvGet('k')).toBe('from-db-3');
     expect(openMock).toHaveBeenCalledTimes(3);
+  });
+
+  it('keeps memory fallback outbox items visible in outboxGetAll when IDB put fails with QuotaExceededError (AUD2-9)', async () => {
+    const mockDb = {
+      onclose: null as null | (() => void),
+      onversionchange: null as null | (() => void),
+      close: vi.fn(),
+      transaction: vi.fn((_store: string, mode: string) => {
+        const tx: Record<string, unknown> = {
+          oncomplete: null,
+          onerror: null,
+          onabort: null,
+          objectStore: () =>
+            mode === 'readwrite'
+              ? {
+                  put: () => {
+                    queueMicrotask(() => (tx.onerror as (() => void) | null)?.());
+                  },
+                }
+              : {
+                  getAll: () => {
+                    const req: Record<string, unknown> = { result: [] };
+                    queueMicrotask(() => (req.onsuccess as (() => void) | null)?.());
+                    return req;
+                  },
+                },
+        };
+        return tx;
+      }),
+    };
+
+    vi.stubGlobal('indexedDB', {
+      open: vi.fn(() => {
+        const req: Record<string, unknown> = { result: mockDb };
+        queueMicrotask(() => (req.onsuccess as (() => void) | null)?.());
+        return req;
+      }),
+    });
+
+    await outboxPut({ key: 'score:10:20', summaryText: '04:12' });
+    const all = await outboxGetAll<{ key: string; summaryText: string }>();
+    expect(all).toHaveLength(1);
+    expect(all[0].key).toBe('score:10:20');
   });
 });
