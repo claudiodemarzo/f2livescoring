@@ -151,8 +151,8 @@ export function JudgeLaneView({
 
   const projected = projectHeatTimer(heat.timer, nowMs, clockOffsetMs, localFallbackTimer);
   const guided = useMemo(
-    () => computeGuidedSnapshot(workout, cursor),
-    [workout, cursor]
+    () => computeGuidedSnapshot(workout, cursor, guidedEnabled),
+    [workout, cursor, guidedEnabled]
   );
 
   const capSeconds = guided.block?.timeCapSeconds ?? null;
@@ -702,16 +702,26 @@ export function JudgeLaneView({
                     <div class="mt-1 flex items-center justify-center gap-1">
                       <button
                         type="button"
-                        onClick={() => dispatchAction({ type: 'SET_ROUND', delta: -1 })}
-                        class="pad-key font-tabular h-8 w-8 rounded-sm border border-[var(--border-strong)] bg-[var(--bg-surface)] font-bold"
+                        disabled={!judgingUnlocked || cursor.currentRound <= 1}
+                        onClick={() => {
+                          if (!judgingUnlocked) return;
+                          if (guidedEnabled) setGuidedEnabled(false);
+                          dispatchAction({ type: 'SET_ROUND', delta: -1 });
+                        }}
+                        class="pad-key font-tabular h-8 w-8 rounded-sm border border-[var(--border-strong)] bg-[var(--bg-surface)] font-bold disabled:opacity-35"
                       >
                         -
                       </button>
                       <span class="font-tabular w-6 text-xs font-bold">{cursor.currentRound}</span>
                       <button
                         type="button"
-                        onClick={() => dispatchAction({ type: 'SET_ROUND', delta: 1 })}
-                        class="pad-key font-tabular h-8 w-8 rounded-sm border border-[var(--border-strong)] bg-[var(--bg-surface)] font-bold"
+                        disabled={!judgingUnlocked}
+                        onClick={() => {
+                          if (!judgingUnlocked) return;
+                          if (guidedEnabled) setGuidedEnabled(false);
+                          dispatchAction({ type: 'SET_ROUND', delta: 1 });
+                        }}
+                        class="pad-key font-tabular h-8 w-8 rounded-sm border border-[var(--border-strong)] bg-[var(--bg-surface)] font-bold disabled:opacity-35"
                       >
                         +
                       </button>
@@ -725,30 +735,40 @@ export function JudgeLaneView({
                     <div class="mt-1 flex items-center justify-center gap-1">
                       <button
                         type="button"
-                        onClick={() =>
+                        disabled={!judgingUnlocked || cursor.currentMovementIndex <= 0}
+                        onClick={() => {
+                          if (!judgingUnlocked) return;
+                          if (guidedEnabled) setGuidedEnabled(false);
                           dispatchAction({
                             type: 'SET_MOVEMENT',
                             delta: -1,
                             maxMovementIndex: Math.max(0, guided.movements.length - 1),
-                          })
-                        }
-                        class="pad-key font-tabular h-8 w-8 rounded-sm border border-[var(--border-strong)] bg-[var(--bg-surface)] font-bold"
+                          });
+                        }}
+                        class="pad-key font-tabular h-8 w-8 rounded-sm border border-[var(--border-strong)] bg-[var(--bg-surface)] font-bold disabled:opacity-35"
                       >
                         -
                       </button>
                       <span class="font-tabular w-6 text-xs font-bold">
-                        {cursor.currentMovementIndex + 1}
+                        {Math.min(cursor.currentMovementIndex, Math.max(0, guided.movements.length - 1)) + 1}
                       </span>
                       <button
                         type="button"
-                        onClick={() =>
+                        disabled={
+                          !judgingUnlocked ||
+                          guided.movements.length <= 1 ||
+                          cursor.currentMovementIndex >= guided.movements.length - 1
+                        }
+                        onClick={() => {
+                          if (!judgingUnlocked) return;
+                          if (guidedEnabled) setGuidedEnabled(false);
                           dispatchAction({
                             type: 'SET_MOVEMENT',
                             delta: 1,
                             maxMovementIndex: Math.max(0, guided.movements.length - 1),
-                          })
-                        }
-                        class="pad-key font-tabular h-8 w-8 rounded-sm border border-[var(--border-strong)] bg-[var(--bg-surface)] font-bold"
+                          });
+                        }}
+                        class="pad-key font-tabular h-8 w-8 rounded-sm border border-[var(--border-strong)] bg-[var(--bg-surface)] font-bold disabled:opacity-35"
                       >
                         +
                       </button>
@@ -762,8 +782,9 @@ export function JudgeLaneView({
                     <div class="mt-1 flex justify-center">
                       <button
                         type="button"
+                        disabled={!judgingUnlocked || cursor.currentReps <= 0}
                         onClick={() => handleRepDelta(-1)}
-                        class="pad-key font-tabular h-8 w-full rounded-sm border border-[var(--border-strong)] bg-[var(--bg-surface)] text-xs font-bold"
+                        class="pad-key font-tabular h-8 w-full rounded-sm border border-[var(--border-strong)] bg-[var(--bg-surface)] text-xs font-bold disabled:opacity-35"
                       >
                         -1
                       </button>

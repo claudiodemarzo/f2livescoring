@@ -207,4 +207,21 @@ describe('workoutEngine', () => {
     const backTo1B = switchBlockCursor(multiBlockWorkout, backTo1A.nextCursor, 1, backTo1A.blockSnapshots, 'ACTIVE');
     expect(backTo1B.nextCursor.currentReps).toBe(15);
   });
+
+  it('honors manual round & clamped movement index when guidedEnabled is false (AUD-10)', () => {
+    const manualCursor = baseCursor({ currentReps: 0, currentRound: 3, currentMovementIndex: 2 });
+    const freeSnap = computeGuidedSnapshot(AMRAP_WORKOUT, manualCursor, false);
+    expect(freeSnap.isGuided).toBe(false);
+    expect(freeSnap.currentRound).toBe(3);
+    expect(freeSnap.currentMovement?.movementName).toBe('Air Squats');
+    expect(freeSnap.nextMovement).toBeNull();
+
+    // Out-of-bounds movement index clamps cleanly to last movement
+    const clampedSnap = computeGuidedSnapshot(
+      AMRAP_WORKOUT,
+      baseCursor({ currentRound: 2, currentMovementIndex: 99 }),
+      false
+    );
+    expect(clampedSnap.currentMovement?.movementName).toBe('Air Squats');
+  });
 });

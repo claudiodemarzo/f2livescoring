@@ -85,7 +85,8 @@ export function sortMovements(block: WorkoutBlockResponse | null | undefined): W
  */
 export function computeGuidedSnapshot(
   workout: WorkoutResponse | null | undefined,
-  cursor: LaneLiveCursor
+  cursor: LaneLiveCursor,
+  guidedEnabled = true
 ): GuidedMovementSnapshot {
   const blocks = workout?.blocks
     ? [...workout.blocks].sort((a, b) => a.orderIndex - b.orderIndex)
@@ -99,6 +100,7 @@ export function computeGuidedSnapshot(
 
   const countableMovements = movements.filter((m) => m.reps != null && m.reps > 0);
   const isRepGuided =
+    guidedEnabled &&
     block != null &&
     scoreType !== 'WEIGHT' &&
     countableMovements.length > 0 &&
@@ -229,7 +231,7 @@ export function applyRepDelta(
   delta: number,
   guidedEnabled: boolean
 ): RepStepResult {
-  const prevGuided = computeGuidedSnapshot(workout, cursor);
+  const prevGuided = computeGuidedSnapshot(workout, cursor, guidedEnabled);
   const nextReps = Math.max(0, cursor.currentReps + delta);
 
   const tentative: LaneLiveCursor = {
@@ -258,7 +260,7 @@ export function applyRepDelta(
       : nextReps;
 
   const updated: LaneLiveCursor = { ...tentative, currentReps: boundedReps };
-  const nextGuided = computeGuidedSnapshot(workout, updated);
+  const nextGuided = computeGuidedSnapshot(workout, updated, guidedEnabled);
 
   const nextMovIndex = nextGuided.currentMovement
     ? Math.max(0, nextGuided.movements.findIndex((m) => m.id === nextGuided.currentMovement?.id))
