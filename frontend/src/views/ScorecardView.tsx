@@ -209,11 +209,22 @@ export function ScorecardView({
       let changed = false;
       const next = { ...prev };
       for (const b of scoredBlocks) {
-        const existing = existingByBlock[b.id];
-        const shouldInit = !next[b.id];
-        const shouldHydrateServer = Boolean(existing) && !dirtyBlocksRef.current.has(b.id);
-        if (shouldInit || shouldHydrateServer) {
-          next[b.id] = initialDraftForBlock(b, cursorForBlock(b.id), existing);
+        if (dirtyBlocksRef.current.has(b.id)) continue;
+        const fresh = initialDraftForBlock(b, cursorForBlock(b.id), existingByBlock[b.id]);
+        const cur = next[b.id];
+        if (
+          !cur ||
+          cur.outcome !== fresh.outcome ||
+          cur.timeText !== fresh.timeText ||
+          cur.repsText !== fresh.repsText ||
+          cur.numericText !== fresh.numericText ||
+          cur.tiebreakText !== fresh.tiebreakText ||
+          cur.penaltyRepsText !== fresh.penaltyRepsText ||
+          cur.penaltySecondsText !== fresh.penaltySecondsText ||
+          cur.noRepText !== fresh.noRepText ||
+          cur.notes !== fresh.notes
+        ) {
+          next[b.id] = fresh;
           changed = true;
         }
       }
@@ -233,7 +244,7 @@ export function ScorecardView({
       }
       return changed ? next : prev;
     });
-  }, [scoredBlocks, existingByBlock, blockCursors]);
+  }, [scoredBlocks, existingByBlock, blockCursors, liveCursor]);
 
   if (!activeBlock || !lane.participantId) {
     return (

@@ -831,7 +831,11 @@ export function App() {
 
   // Handle every live rep / no-rep / weight / tiebreak / finish tap
   const handleLaneCursorUpdate = useCallback(
-    async (next: LaneLiveCursor, allowBackendSync: boolean) => {
+    async (
+      next: LaneLiveCursor,
+      allowBackendSync: boolean,
+      blockSnapshots?: Record<number, LaneLiveCursor>
+    ) => {
       if (!activeHeat || !activeLane || !session) return;
       const key = `${activeHeat.id}:${activeLane.laneNumber}`;
       lastLocalTapAtRef.current[key] = Date.now();
@@ -840,9 +844,13 @@ export function App() {
 
       const sortedBlocks = sortBlocks(activeWorkout);
       const currentBlock = sortedBlocks[next.currentBlockIndex];
-      if (currentBlock) {
+      if (currentBlock || (blockSnapshots && Object.keys(blockSnapshots).length > 0)) {
         setLocalBlockCursors((prev) => {
-          const laneMap = { ...(prev[key] ?? {}), [currentBlock.id]: next };
+          const laneMap: Record<number, LaneLiveCursor> = {
+            ...(prev[key] ?? {}),
+            ...(blockSnapshots ?? {}),
+            ...(currentBlock ? { [currentBlock.id]: next } : {}),
+          };
           kvSet(`laneBlocks:${key}`, laneMap).catch(() => {});
           return { ...prev, [key]: laneMap };
         });

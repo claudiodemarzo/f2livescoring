@@ -51,7 +51,11 @@ interface JudgeLaneViewProps {
   canHeadJudge: boolean;
   localFallbackTimer: LocalFallbackTimer | null;
   nextLockedHeat: { heatId: number; heatNumber: number; laneNumber: number } | null;
-  onUpdateCursor: (next: LaneLiveCursor, allowBackendSync: boolean) => void;
+  onUpdateCursor: (
+    next: LaneLiveCursor,
+    allowBackendSync: boolean,
+    blockSnapshots?: Record<number, LaneLiveCursor>
+  ) => void;
   onStartLocalFallback: () => void;
   onStopLocalFallback: () => void;
   onOpenScorecard: () => void;
@@ -211,7 +215,7 @@ export function JudgeLaneView({
       blockCursorsRef.current = { ...blockCursorsRef.current, [curBlk.id]: result.state.cursor };
     }
     setUndoStack(result.state.undoStack);
-    onUpdateCursor(result.state.cursor, serverAllowsJudging);
+    onUpdateCursor(result.state.cursor, serverAllowsJudging, blockCursorsRef.current);
     return result;
   }
 
