@@ -13,7 +13,7 @@ function openDb(): Promise<IDBDatabase | null> {
     return Promise.resolve(null);
   }
   if (!dbPromise) {
-    dbPromise = new Promise((resolve) => {
+    const opening = new Promise<IDBDatabase | null>((resolve) => {
       try {
         const req = indexedDB.open(DB_NAME, DB_VERSION);
         req.onupgradeneeded = () => {
@@ -25,14 +25,43 @@ function openDb(): Promise<IDBDatabase | null> {
             db.createObjectStore(STORE_OUTBOX, { keyPath: 'key' });
           }
         };
-        req.onsuccess = () => resolve(req.result);
-        req.onerror = () => resolve(null);
+        req.onsuccess = () => {
+          const db = req.result;
+          db.onclose = () => {
+            if (dbPromise === opening) dbPromise = null;
+          };
+          db.onversionchange = () => {
+            try {
+              db.close();
+            } catch {
+              // ignore
+            }
+            if (dbPromise === opening) dbPromise = null;
+          };
+          resolve(db);
+        };
+        req.onerror = () => {
+          if (dbPromise === opening) dbPromise = null;
+          resolve(null);
+        };
+        req.onblocked = () => {
+          if (dbPromise === opening) dbPromise = null;
+          resolve(null);
+        };
       } catch {
+        dbPromise = null;
         resolve(null);
       }
     });
+    dbPromise = opening;
   }
   return dbPromise;
+}
+
+function handleTxException(err: unknown): void {
+  if (err && typeof err === 'object' && 'name' in err && (err as { name: unknown }).name === 'InvalidStateError') {
+    dbPromise = null;
+  }
 }
 
 export async function kvGet<T>(key: string): Promise<T | null> {
@@ -46,7 +75,9 @@ export async function kvGet<T>(key: string): Promise<T | null> {
       const req = tx.objectStore(STORE_KV).get(key);
       req.onsuccess = () => resolve((req.result as T | undefined) ?? null);
       req.onerror = () => resolve((memoryKv.get(key) as T | undefined) ?? null);
-    } catch {
+      tx.onabort = () => resolve((memoryKv.get(key) as T | undefined) ?? null);
+    } catch (err) {
+      handleTxException(err);
       resolve((memoryKv.get(key) as T | undefined) ?? null);
     }
   });
@@ -62,7 +93,9 @@ export async function kvSet<T>(key: string, value: T): Promise<void> {
       tx.objectStore(STORE_KV).put(value, key);
       tx.oncomplete = () => resolve();
       tx.onerror = () => resolve();
-    } catch {
+      tx.onabort = () => resolve();
+    } catch (err) {
+      handleTxException(err);
       resolve();
     }
   });
@@ -78,7 +111,9 @@ export async function kvDelete(key: string): Promise<void> {
       tx.objectStore(STORE_KV).delete(key);
       tx.oncomplete = () => resolve();
       tx.onerror = () => resolve();
-    } catch {
+      tx.onabort = () => resolve();
+    } catch (err) {
+      handleTxException(err);
       resolve();
     }
   });
@@ -95,7 +130,9 @@ export async function outboxGetAll<T extends { key: string }>(): Promise<T[]> {
       const req = tx.objectStore(STORE_OUTBOX).getAll();
       req.onsuccess = () => resolve((req.result as T[]) ?? []);
       req.onerror = () => resolve(Array.from(memoryOutbox.values()) as T[]);
-    } catch {
+      tx.onabort = () => resolve(Array.from(memoryOutbox.values()) as T[]);
+    } catch (err) {
+      handleTxException(err);
       resolve(Array.from(memoryOutbox.values()) as T[]);
     }
   });
@@ -111,7 +148,9 @@ export async function outboxPut<T extends { key: string }>(item: T): Promise<voi
       tx.objectStore(STORE_OUTBOX).put(item);
       tx.oncomplete = () => resolve();
       tx.onerror = () => resolve();
-    } catch {
+      tx.onabort = () => resolve();
+    } catch (err) {
+      handleTxException(err);
       resolve();
     }
   });
@@ -127,7 +166,9 @@ export async function outboxDelete(key: string): Promise<void> {
       tx.objectStore(STORE_OUTBOX).delete(key);
       tx.oncomplete = () => resolve();
       tx.onerror = () => resolve();
-    } catch {
+      tx.onabort = () => resolve();
+    } catch (err) {
+      handleTxException(err);
       resolve();
     }
   });
@@ -136,4 +177,5 @@ export async function outboxDelete(key: string): Promise<void> {
 export async function clearMemoryForTests(): Promise<void> {
   memoryKv.clear();
   memoryOutbox.clear();
+  dbPromise = null;
 }
