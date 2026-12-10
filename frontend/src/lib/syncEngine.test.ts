@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { ApiError } from './api';
-import { clearMemoryForTests } from './idb';
+import { clearMemoryForTests, kvSet } from './idb';
 import {
   buildBackupExportJson,
   enqueueJudgeNote,
@@ -8,8 +8,10 @@ import {
   enqueueScoreSubmission,
   flushOutbox,
   hasUnsyncedLocalFallbackProgress,
+  isCountdownBlockingFinish,
   listOutbox,
   loadCachedBundle,
+  loadFallbackPromotionCandidates,
   loadLocalFallbackTimers,
   mergeAndSaveCachedBundle,
   mergeHeatPreservingJudgeCodes,
@@ -384,5 +386,85 @@ describe('syncEngine', () => {
     expect(synced.authRequired).toBe(false);
     expect(synced.syncedCount).toBe(2);
     expect(synced.remainingCount).toBe(0);
+  });
+
+  it('recovers fallback drafts from IDB after reload and defers FINISHED promotion during active COUNTDOWN (AUD2-1)', async () => {
+    await kvSet('laneDraft:1:1', {
+      liveStatus: 'FINISHED',
+      currentBlockIndex: 0,
+      currentRound: 2,
+      currentMovementIndex: 0,
+      currentReps: 50,
+      noRepCount: 0,
+      currentWeight: null,
+      lastTiebreakSeconds: null,
+      finishTimeSeconds: 185.2,
+    });
+
+    const startMs = Date.parse('2026-12-09T10:00:00.000Z');
+    const heat = {
+      id: 1,
+      heatNumber: 1,
+      timer: {
+        status: 'COUNTDOWN' as const,
+        countdownSeconds: 10,
+        timerStartedAt: new Date(startMs).toISOString(),
+        timerPausedAt: null,
+        accumulatedPausedMillis: 0,
+        timerStoppedAt: null,
+        elapsedMillis: -5000,
+        serverTime: new Date(startMs + 5000).toISOString(),
+      },
+      lanes: [
+        {
+          id: 11,
+          laneNumber: 1,
+          participantId: 101,
+          participantName: 'Athlete A',
+          bibNumber: 1,
+          boxClub: null,
+          country: null,
+          judgeId: null,
+          judgeName: null,
+          judgeCode: null,
+          liveStatus: 'ACTIVE' as const,
+          currentBlockIndex: 0,
+          currentRound: 1,
+          currentMovementIndex: 0,
+          currentReps: 0,
+          noRepCount: 0,
+          currentWeight: null,
+          lastTiebreakSeconds: null,
+          finishTimeSeconds: null,
+          liveRank: null,
+          lastUpdatedAt: null,
+        },
+      ],
+    } as never;
+
+    // Memory cursors empty (simulates reload onto /heats before lane view opens) -> recovers from IDB
+    const candidates = await loadFallbackPromotionCandidates(heat, {});
+    expect(candidates).toHaveLength(1);
+    expect(candidates[0].cursor.currentReps).toBe(50);
+    expect(candidates[0].cursor.liveStatus).toBe('FINISHED');
+
+    // During COUNTDOWN (5s remaining), FINISHED promotion must defer so server won't return HTTP 400
+    const duringCountdown = isCountdownBlockingFinish(
+      (heat as { timer: never }).timer,
+      startMs + 5000,
+      0,
+      candidates.map((c) => c.cursor)
+    );
+    expect(duringCountdown.blocked).toBe(true);
+    expect(duringCountdown.retryDelayMs).toBeGreaterThanOrEqual(5000);
+
+    // Once countdown hits 0 (elapsedMs >= 0), promotion proceeds cleanly
+    const afterGo = isCountdownBlockingFinish(
+      (heat as { timer: never }).timer,
+      startMs + 10_500,
+      0,
+      candidates.map((c) => c.cursor)
+    );
+    expect(afterGo.blocked).toBe(false);
   });
 });

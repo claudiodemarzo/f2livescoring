@@ -20,8 +20,10 @@ import {
   enqueueLiveUpdate,
   flushOutbox,
   hasUnsyncedLocalFallbackProgress,
+  isCountdownBlockingFinish,
   listOutbox,
   loadCachedBundle,
+  loadFallbackPromotionCandidates,
   loadLocalFallbackTimers,
   loadLocalReceipts,
   markOutboxItemPending,
@@ -151,6 +153,10 @@ export function App() {
   const localFallbackTimersRef = useRef<Record<number, LocalFallbackTimer>>(localFallbackTimers);
   localFallbackTimersRef.current = localFallbackTimers;
   const [clockOffsetMs, setClockOffsetMs] = useState(0);
+  const clockOffsetMsRef = useRef(clockOffsetMs);
+  clockOffsetMsRef.current = clockOffsetMs;
+  const promotingFallbackHeatsRef = useRef<Set<number>>(new Set());
+  const deferredPromotionTimersRef = useRef<Record<number, number>>({});
 
   // Network, WS, outbox & receipts
   const [isBrowserOnline, setIsBrowserOnline] = useState(() =>
@@ -304,74 +310,132 @@ export function App() {
     });
   }, []);
 
-  const promoteFallbackProgressForHeat = useCallback((incoming: HeatResponse) => {
-    const hadFallback = Boolean(localFallbackTimersRef.current[incoming.id]);
+  // Cleanup any deferred countdown-finish promotion timers on unmount
+  useEffect(() => {
+    return () => {
+      for (const id of Object.values(deferredPromotionTimersRef.current)) {
+        window.clearTimeout(id);
+      }
+      deferredPromotionTimersRef.current = {};
+    };
+  }, []);
+
+  const promoteFallbackProgressForHeat = useCallback(async (incoming: HeatResponse) => {
     const serverStarted =
       incoming.timer.status !== 'SCHEDULED' && incoming.timer.status !== 'WARMUP';
-    if (!hadFallback || !serverStarted) return;
+    if (!serverStarted) return;
+    if (promotingFallbackHeatsRef.current.has(incoming.id)) return;
 
-    const canSyncLive = ['COUNTDOWN', 'RUNNING', 'PAUSED', 'FINISHED'].includes(
-      incoming.timer.status
-    );
-    const toEnqueue: Array<{ lane: HeatLaneResponse; cursor: LaneLiveCursor }> = [];
-    for (const l of incoming.lanes) {
-      const key = `${incoming.id}:${l.laneNumber}`;
-      const local = localCursorsRef.current[key];
-      if (local && hasUnsyncedLocalFallbackProgress(local, l)) {
-        toEnqueue.push({ lane: l, cursor: local });
+    promotingFallbackHeatsRef.current.add(incoming.id);
+    try {
+      const persistedFallbacks = await loadLocalFallbackTimers();
+      const hadFallback = Boolean(
+        localFallbackTimersRef.current[incoming.id] || persistedFallbacks[incoming.id]
+      );
+      if (!hadFallback) return;
+
+      const candidates = await loadFallbackPromotionCandidates(incoming, localCursorsRef.current);
+      const canSyncLive = ['COUNTDOWN', 'RUNNING', 'PAUSED', 'FINISHED'].includes(
+        incoming.timer.status
+      );
+
+      if (candidates.length > 0) {
+        // Ensure localCursors holds the recovered drafts immediately (even if hydrated from IDB after reload)
+        setLocalCursors((prev) => {
+          const next = { ...prev };
+          for (const { key, cursor } of candidates) {
+            next[key] = cursor;
+          }
+          localCursorsRef.current = next;
+          return next;
+        });
       }
-    }
 
-    setLocalFallbackTimers((prev) => {
-      if (!prev[incoming.id]) return prev;
-      const copy = { ...prev };
-      delete copy[incoming.id];
-      saveLocalFallbackTimers(copy).catch(() => {});
-      return copy;
-    });
-
-    if (canSyncLive && toEnqueue.length > 0) {
-      const judgeCode = sessionRef.current?.judgeCode || undefined;
-      Promise.all(
-        toEnqueue.map(({ lane, cursor }) =>
-          enqueueLiveUpdate(
-            incoming.id,
-            lane.laneNumber,
-            `H${incoming.heatNumber} · L${lane.laneNumber} (${lane.participantName || ''})`,
-            {
-              liveStatus: cursor.liveStatus,
-              currentBlockIndex: cursor.currentBlockIndex,
-              currentRound: cursor.currentRound,
-              currentMovementIndex: cursor.currentMovementIndex,
-              currentReps: cursor.currentReps,
-              noRepCount: cursor.noRepCount,
-              currentWeight: cursor.currentWeight,
-              tiebreakSeconds: cursor.lastTiebreakSeconds,
-              finishTimeSeconds: cursor.liveStatus === 'FINISHED' ? cursor.finishTimeSeconds : null,
-              judgeCode,
+      if (canSyncLive && candidates.length > 0) {
+        const countdownCheck = isCountdownBlockingFinish(
+          incoming.timer,
+          Date.now(),
+          clockOffsetMsRef.current,
+          candidates.map((c) => c.cursor)
+        );
+        if (countdownCheck.blocked) {
+          // Defer promotion until server countdown reaches 00:00 so backend doesn't reject FINISHED with HTTP 400 (AUD2-1)
+          if (incoming.timer.status === 'COUNTDOWN') {
+            if (deferredPromotionTimersRef.current[incoming.id]) {
+              window.clearTimeout(deferredPromotionTimersRef.current[incoming.id]);
             }
+            deferredPromotionTimersRef.current[incoming.id] = window.setTimeout(() => {
+              delete deferredPromotionTimersRef.current[incoming.id];
+              promoteFallbackProgressForHeat(incoming);
+            }, countdownCheck.retryDelayMs);
+          }
+          return;
+        }
+
+        const judgeCode = sessionRef.current?.judgeCode || undefined;
+        await Promise.all(
+          candidates.map(({ lane, cursor }) =>
+            enqueueLiveUpdate(
+              incoming.id,
+              lane.laneNumber,
+              `H${incoming.heatNumber} · L${lane.laneNumber} (${lane.participantName || ''})`,
+              {
+                liveStatus: cursor.liveStatus,
+                currentBlockIndex: cursor.currentBlockIndex,
+                currentRound: cursor.currentRound,
+                currentMovementIndex: cursor.currentMovementIndex,
+                currentReps: cursor.currentReps,
+                noRepCount: cursor.noRepCount,
+                currentWeight: cursor.currentWeight,
+                tiebreakSeconds: cursor.lastTiebreakSeconds,
+                finishTimeSeconds: cursor.liveStatus === 'FINISHED' ? cursor.finishTimeSeconds : null,
+                judgeCode,
+              }
+            )
           )
-        )
-      )
-        .then(() => listOutbox())
-        .then((q) => {
-          setOutbox(q);
-          runOutboxFlushRef.current();
-        })
-        .catch(() => {});
+        );
+        // Synchronize outboxRef BEFORE clearing localFallbackTimers so no STOMP frame can wipe localCursors (AUD2-1)
+        const updatedQueue = await listOutbox();
+        outboxRef.current = updatedQueue;
+        setOutbox(updatedQueue);
+      }
+
+      if (deferredPromotionTimersRef.current[incoming.id]) {
+        window.clearTimeout(deferredPromotionTimersRef.current[incoming.id]);
+        delete deferredPromotionTimersRef.current[incoming.id];
+      }
+
+      const nextFallbacks = { ...persistedFallbacks, ...localFallbackTimersRef.current };
+      delete nextFallbacks[incoming.id];
+      localFallbackTimersRef.current = nextFallbacks;
+      await saveLocalFallbackTimers(nextFallbacks);
+      setLocalFallbackTimers(nextFallbacks);
+
+      if (canSyncLive && candidates.length > 0) {
+        runOutboxFlushRef.current();
+      }
+    } catch {
+      // keep fallback timer intact so next reconnect retries cleanly
+    } finally {
+      promotingFallbackHeatsRef.current.delete(incoming.id);
     }
   }, []);
 
   const mergeHeatFromServer = useCallback(
     (incoming: HeatResponse) => {
-      setClockOffsetMs(computeClockOffsetMs(incoming.timer.serverTime, Date.now()));
+      const nextOffset = computeClockOffsetMs(incoming.timer.serverTime, Date.now());
+      clockOffsetMsRef.current = nextOffset;
+      setClockOffsetMs(nextOffset);
       setHeats((prev) => {
         const prevHeat = prev.find((h) => h.id === incoming.id);
         const merged = mergeHeatPreservingJudgeCodes(prevHeat, incoming, judgesRef.current);
         return prevHeat ? prev.map((h) => (h.id === incoming.id ? merged : h)) : [...prev, merged];
       });
 
-      const hadFallback = Boolean(localFallbackTimersRef.current[incoming.id]);
+      const hadFallback = Boolean(
+        localFallbackTimersRef.current[incoming.id] ||
+          promotingFallbackHeatsRef.current.has(incoming.id)
+      );
       const now = Date.now();
       const isReset = incoming.timer.status === 'SCHEDULED' && !hadFallback;
 

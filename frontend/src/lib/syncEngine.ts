@@ -13,7 +13,7 @@ import type {
 } from '../types/api';
 import { ApiError, type F2ApiClient } from './api';
 import { kvGet, kvSet, outboxDelete, outboxGetAll, outboxPut } from './idb';
-import type { LocalFallbackTimer } from './timerEngine';
+import { projectHeatTimer, type LocalFallbackTimer } from './timerEngine';
 import type { LaneLiveCursor } from './workoutEngine';
 
 export type OutboxKind = 'LIVE_UPDATE' | 'SUBMIT_SCORE' | 'JUDGE_NOTE';
@@ -204,6 +204,56 @@ export function hasUnsyncedLocalFallbackProgress(
     serverLane.lastTiebreakSeconds == null &&
     (serverLane.liveStatus === 'WAITING' || serverLane.liveStatus === 'ACTIVE')
   );
+}
+
+/**
+ * Loads all lanes on a heat that have unsynced local fallback progress, falling back to
+ * persisted IDB laneDraft:<heatId>:<laneNumber> when React state hasn't hydrated yet (AUD2-1).
+ */
+export async function loadFallbackPromotionCandidates(
+  heat: HeatResponse,
+  memoryCursors: Record<string, LaneLiveCursor>
+): Promise<Array<{ key: string; lane: HeatLaneResponse; cursor: LaneLiveCursor }>> {
+  const results = await Promise.all(
+    heat.lanes.map(async (lane) => {
+      const key = `${heat.id}:${lane.laneNumber}`;
+      const cursor = memoryCursors[key] ?? (await kvGet<LaneLiveCursor>(`laneDraft:${key}`)) ?? undefined;
+      if (cursor && hasUnsyncedLocalFallbackProgress(cursor, lane)) {
+        return { key, lane, cursor };
+      }
+      return null;
+    })
+  );
+  return results.filter(
+    (entry): entry is { key: string; lane: HeatLaneResponse; cursor: LaneLiveCursor } => entry !== null
+  );
+}
+
+/**
+ * Backend LiveJudgingService rejects FINISHED / finishTimeSeconds with HTTP 400 while
+ * heat countdown is still active (elapsedMs < 0). Detects when promotion must wait for Go (AUD2-1).
+ */
+export function isCountdownBlockingFinish(
+  timer: HeatResponse['timer'],
+  nowMs: number,
+  clockOffsetMs: number,
+  cursors: LaneLiveCursor[]
+): { blocked: boolean; retryDelayMs: number } {
+  const hasFinish = cursors.some(
+    (c) => c.liveStatus === 'FINISHED' || c.finishTimeSeconds != null
+  );
+  if (!hasFinish) return { blocked: false, retryDelayMs: 0 };
+  const projected = projectHeatTimer(timer, nowMs, clockOffsetMs);
+  if (
+    (timer.status === 'COUNTDOWN' || timer.status === 'PAUSED') &&
+    projected.isCountdown
+  ) {
+    return {
+      blocked: true,
+      retryDelayMs: Math.max(300, Math.abs(projected.elapsedMs) + 350),
+    };
+  }
+  return { blocked: false, retryDelayMs: 0 };
 }
 
 /**
