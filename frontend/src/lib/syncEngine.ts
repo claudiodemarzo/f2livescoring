@@ -1,6 +1,7 @@
 import type {
   ArenaResponse,
   EventConfigResponse,
+  HeatLaneResponse,
   HeatResponse,
   JudgeNoteRequest,
   JudgeNoteResponse,
@@ -12,6 +13,8 @@ import type {
 } from '../types/api';
 import { ApiError, type F2ApiClient } from './api';
 import { kvGet, kvSet, outboxDelete, outboxGetAll, outboxPut } from './idb';
+import type { LocalFallbackTimer } from './timerEngine';
+import type { LaneLiveCursor } from './workoutEngine';
 
 export type OutboxKind = 'LIVE_UPDATE' | 'SUBMIT_SCORE' | 'JUDGE_NOTE';
 export type OutboxItemStatus = 'pending' | 'conflict';
@@ -90,6 +93,7 @@ export interface LocalReceiptRecord {
 
 const CACHE_KEY_BUNDLE = 'cache:event-bundle';
 const CACHE_KEY_RECEIPTS = 'cache:local-receipts';
+const CACHE_KEY_FALLBACK_TIMERS = 'cache:local-fallback-timers';
 
 let revisionSeq = 0;
 function nextRevision(existing?: OutboxItem): number {
@@ -161,6 +165,45 @@ export async function mergeAndSaveCachedBundle(
 
 export async function loadLocalReceipts(): Promise<LocalReceiptRecord[]> {
   return (await kvGet<LocalReceiptRecord[]>(CACHE_KEY_RECEIPTS)) ?? [];
+}
+
+export async function loadLocalFallbackTimers(): Promise<Record<number, LocalFallbackTimer>> {
+  const saved = await kvGet<Record<number, LocalFallbackTimer>>(CACHE_KEY_FALLBACK_TIMERS);
+  return saved && typeof saved === 'object' ? saved : {};
+}
+
+export async function saveLocalFallbackTimers(
+  timers: Record<number, LocalFallbackTimer>
+): Promise<void> {
+  await kvSet(CACHE_KEY_FALLBACK_TIMERS, timers);
+}
+
+/**
+ * Returns true when a lane holds unsynced non-zero local fallback progress
+ * while the server still reports a fresh/unmodified lane state (AUD-5).
+ */
+export function hasUnsyncedLocalFallbackProgress(
+  local: LaneLiveCursor | undefined,
+  serverLane: HeatLaneResponse
+): boolean {
+  if (!local) return false;
+  const localHasWork =
+    local.currentReps > 0 ||
+    local.noRepCount > 0 ||
+    local.currentWeight != null ||
+    local.finishTimeSeconds != null ||
+    local.lastTiebreakSeconds != null ||
+    (local.liveStatus !== 'WAITING' && local.liveStatus !== 'ACTIVE');
+  if (!localHasWork) return false;
+
+  return (
+    serverLane.currentReps === 0 &&
+    serverLane.noRepCount === 0 &&
+    serverLane.currentWeight == null &&
+    serverLane.finishTimeSeconds == null &&
+    serverLane.lastTiebreakSeconds == null &&
+    (serverLane.liveStatus === 'WAITING' || serverLane.liveStatus === 'ACTIVE')
+  );
 }
 
 export async function recordLocalReceipt(

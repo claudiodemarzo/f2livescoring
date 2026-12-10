@@ -13,12 +13,15 @@ import {
   enqueueJudgeNote,
   enqueueLiveUpdate,
   flushOutbox,
+  hasUnsyncedLocalFallbackProgress,
   listOutbox,
   loadCachedBundle,
+  loadLocalFallbackTimers,
   loadLocalReceipts,
   markOutboxItemPending,
   mergeAndSaveCachedBundle,
   removeOutboxItem,
+  saveLocalFallbackTimers,
   updateQueuedScorePinAndRetry,
   type CachedEventBundle,
   type LocalReceiptRecord,
@@ -129,11 +132,15 @@ export function App() {
 
   // Live judging local cursors & anti-flicker timestamps
   const [localCursors, setLocalCursors] = useState<Record<string, LaneLiveCursor>>({});
+  const localCursorsRef = useRef<Record<string, LaneLiveCursor>>(localCursors);
+  localCursorsRef.current = localCursors;
   const [localBlockCursors, setLocalBlockCursors] = useState<
     Record<string, Record<number, LaneLiveCursor>>
   >({});
   const lastLocalTapAtRef = useRef<Record<string, number>>({});
   const [localFallbackTimers, setLocalFallbackTimers] = useState<Record<number, LocalFallbackTimer>>({});
+  const localFallbackTimersRef = useRef<Record<number, LocalFallbackTimer>>(localFallbackTimers);
+  localFallbackTimersRef.current = localFallbackTimers;
   const [clockOffsetMs, setClockOffsetMs] = useState(0);
 
   // Network, WS, outbox & receipts
@@ -159,11 +166,14 @@ export function App() {
     typeof Navigator !== 'undefined' && typeof (Navigator.prototype as unknown as { install?: unknown }).install === 'function'
   );
 
+  const sessionRef = useRef<SessionConfig | null>(session);
+  sessionRef.current = session;
   const stompRef = useRef<F2StompManager | null>(null);
   const outboxRef = useRef<OutboxItem[]>(outbox);
   outboxRef.current = outbox;
   const syncingOutboxRef = useRef(false);
   const pendingFlushRef = useRef(false);
+  const runOutboxFlushRef = useRef<() => Promise<void>>(async () => {});
 
   const api = useMemo(
     () =>
@@ -225,83 +235,152 @@ export function App() {
     };
   }, []);
 
-  // Hydrate offline IndexedDB bundle + outbox + receipts on boot
+  // Hydrate offline IndexedDB bundle + outbox + receipts + fallback timers on boot
   useEffect(() => {
-    Promise.all([loadCachedBundle(), listOutbox(), loadLocalReceipts()]).then(
-      ([bundle, queued, recs]) => {
-        if (bundle.eventConfig) {
-          setEventConfig((cur) => {
-            if (cur) return cur;
-            applyEventBrandColor(bundle.eventConfig!.brandPrimaryColor);
-            return bundle.eventConfig;
-          });
-        }
-        if (bundle.arenas.length) setArenas((cur) => (cur.length > 0 ? cur : bundle.arenas));
-        if (bundle.workouts.length) setWorkouts((cur) => (cur.length > 0 ? cur : bundle.workouts));
-        if (bundle.heats.length) setHeats((cur) => (cur.length > 0 ? cur : bundle.heats));
-        if (bundle.judges.length) setJudges((cur) => (cur.length > 0 ? cur : bundle.judges));
-        if (bundle.judgeNotes.length) {
-          setJudgeNotes((cur) => (cur.length > 0 ? cur : bundle.judgeNotes));
-        }
-        if (bundle.lastSyncedAt) setLastSyncedAt((cur) => cur ?? bundle.lastSyncedAt);
-        setOutbox(queued);
-        setReceipts(recs);
+    Promise.all([
+      loadCachedBundle(),
+      listOutbox(),
+      loadLocalReceipts(),
+      loadLocalFallbackTimers(),
+    ]).then(([bundle, queued, recs, savedFallbacks]) => {
+      if (bundle.eventConfig) {
+        setEventConfig((cur) => {
+          if (cur) return cur;
+          applyEventBrandColor(bundle.eventConfig!.brandPrimaryColor);
+          return bundle.eventConfig;
+        });
       }
-    );
+      if (bundle.arenas.length) setArenas((cur) => (cur.length > 0 ? cur : bundle.arenas));
+      if (bundle.workouts.length) setWorkouts((cur) => (cur.length > 0 ? cur : bundle.workouts));
+      if (bundle.heats.length) setHeats((cur) => (cur.length > 0 ? cur : bundle.heats));
+      if (bundle.judges.length) setJudges((cur) => (cur.length > 0 ? cur : bundle.judges));
+      if (bundle.judgeNotes.length) {
+        setJudgeNotes((cur) => (cur.length > 0 ? cur : bundle.judgeNotes));
+      }
+      if (bundle.lastSyncedAt) setLastSyncedAt((cur) => cur ?? bundle.lastSyncedAt);
+      if (Object.keys(savedFallbacks).length > 0) {
+        setLocalFallbackTimers((cur) => ({ ...savedFallbacks, ...cur }));
+      }
+      setOutbox(queued);
+      setReceipts(recs);
+    });
   }, []);
 
-  const mergeHeatFromServer = useCallback((incoming: HeatResponse) => {
-    setClockOffsetMs(computeClockOffsetMs(incoming.timer.serverTime, Date.now()));
-    setHeats((prev) => {
-      const exists = prev.some((h) => h.id === incoming.id);
-      const next = exists ? prev.map((h) => (h.id === incoming.id ? incoming : h)) : [...prev, incoming];
-      return next;
-    });
+  const promoteFallbackProgressForHeat = useCallback((incoming: HeatResponse) => {
+    const hadFallback = Boolean(localFallbackTimersRef.current[incoming.id]);
+    const serverStarted =
+      incoming.timer.status !== 'SCHEDULED' && incoming.timer.status !== 'WARMUP';
+    if (!hadFallback || !serverStarted) return;
 
-    // Update local lane cursors unless the judge tapped locally within the last 900ms or has a queued offline update
-    const now = Date.now();
-    const isReset = incoming.timer.status === 'SCHEDULED';
-    setLocalCursors((prev) => {
-      let changed = false;
-      const next = { ...prev };
-      for (const l of incoming.lanes) {
-        const key = `${incoming.id}:${l.laneNumber}`;
-        const hasQueued = outboxRef.current.some((i) => i.key === `live:${key}`);
-        const recentTap = now - (lastLocalTapAtRef.current[key] ?? 0) < 900;
-        if (isReset || (!hasQueued && !recentTap)) {
-          next[key] = laneToCursor(l);
-          changed = true;
-        }
+    const canSyncLive = ['COUNTDOWN', 'RUNNING', 'PAUSED', 'FINISHED'].includes(
+      incoming.timer.status
+    );
+    const toEnqueue: Array<{ lane: HeatLaneResponse; cursor: LaneLiveCursor }> = [];
+    for (const l of incoming.lanes) {
+      const key = `${incoming.id}:${l.laneNumber}`;
+      const local = localCursorsRef.current[key];
+      if (local && hasUnsyncedLocalFallbackProgress(local, l)) {
+        toEnqueue.push({ lane: l, cursor: local });
       }
-      return changed ? next : prev;
+    }
+
+    setLocalFallbackTimers((prev) => {
+      if (!prev[incoming.id]) return prev;
+      const copy = { ...prev };
+      delete copy[incoming.id];
+      saveLocalFallbackTimers(copy).catch(() => {});
+      return copy;
     });
 
-    if (isReset) {
-      setLocalBlockCursors((prev) => {
+    if (canSyncLive && toEnqueue.length > 0) {
+      const judgeCode = sessionRef.current?.judgeCode || undefined;
+      Promise.all(
+        toEnqueue.map(({ lane, cursor }) =>
+          enqueueLiveUpdate(
+            incoming.id,
+            lane.laneNumber,
+            `H${incoming.heatNumber} · L${lane.laneNumber} (${lane.participantName || ''})`,
+            {
+              liveStatus: cursor.liveStatus,
+              currentBlockIndex: cursor.currentBlockIndex,
+              currentRound: cursor.currentRound,
+              currentMovementIndex: cursor.currentMovementIndex,
+              currentReps: cursor.currentReps,
+              noRepCount: cursor.noRepCount,
+              currentWeight: cursor.currentWeight,
+              tiebreakSeconds: cursor.lastTiebreakSeconds,
+              finishTimeSeconds: cursor.liveStatus === 'FINISHED' ? cursor.finishTimeSeconds : null,
+              judgeCode,
+            }
+          )
+        )
+      )
+        .then(() => listOutbox())
+        .then((q) => {
+          setOutbox(q);
+          runOutboxFlushRef.current();
+        })
+        .catch(() => {});
+    }
+  }, []);
+
+  const mergeHeatFromServer = useCallback(
+    (incoming: HeatResponse) => {
+      setClockOffsetMs(computeClockOffsetMs(incoming.timer.serverTime, Date.now()));
+      setHeats((prev) => {
+        const exists = prev.some((h) => h.id === incoming.id);
+        const next = exists ? prev.map((h) => (h.id === incoming.id ? incoming : h)) : [...prev, incoming];
+        return next;
+      });
+
+      const hadFallback = Boolean(localFallbackTimersRef.current[incoming.id]);
+      const now = Date.now();
+      const isReset = incoming.timer.status === 'SCHEDULED' && !hadFallback;
+
+      // Update local lane cursors unless the judge tapped locally within 900ms,
+      // has a queued offline update, or holds unsynced local fallback timer progress (AUD-5)
+      setLocalCursors((prev) => {
         let changed = false;
         const next = { ...prev };
         for (const l of incoming.lanes) {
           const key = `${incoming.id}:${l.laneNumber}`;
-          if (next[key]) {
-            delete next[key];
+          const hasQueued = outboxRef.current.some((i) => i.key === `live:${key}`);
+          const recentTap = now - (lastLocalTapAtRef.current[key] ?? 0) < 900;
+          const preserveFallback =
+            hadFallback &&
+            (incoming.timer.status === 'SCHEDULED' ||
+              incoming.timer.status === 'WARMUP' ||
+              hasUnsyncedLocalFallbackProgress(prev[key], l));
+          if (preserveFallback) continue;
+          if (isReset || (!hasQueued && !recentTap)) {
+            next[key] = laneToCursor(l);
             changed = true;
           }
-          kvDelete(`laneBlocks:${key}`).catch(() => {});
         }
         return changed ? next : prev;
       });
-    }
 
-    // Clear local fallback timer once the real server starts the heat
-    if (incoming.timer.status !== 'SCHEDULED' && incoming.timer.status !== 'WARMUP') {
-      setLocalFallbackTimers((prev) => {
-        if (!prev[incoming.id]) return prev;
-        const copy = { ...prev };
-        delete copy[incoming.id];
-        return copy;
-      });
-    }
-  }, []);
+      if (isReset) {
+        setLocalBlockCursors((prev) => {
+          let changed = false;
+          const next = { ...prev };
+          for (const l of incoming.lanes) {
+            const key = `${incoming.id}:${l.laneNumber}`;
+            if (next[key]) {
+              delete next[key];
+              changed = true;
+            }
+            kvDelete(`laneBlocks:${key}`).catch(() => {});
+          }
+          return changed ? next : prev;
+        });
+      }
+
+      // Preserve/enqueue local fallback progress and clear fallback timer once server starts heat
+      promoteFallbackProgressForHeat(incoming);
+    },
+    [promoteFallbackProgressForHeat]
+  );
 
   // Full offline prefetch of event data
   const refreshAllData = useCallback(async () => {
@@ -339,6 +418,9 @@ export function App() {
         if (heatsRes.value[0]?.timer?.serverTime) {
           setClockOffsetMs(computeClockOffsetMs(heatsRes.value[0].timer.serverTime, Date.now()));
         }
+        for (const h of heatsRes.value) {
+          promoteFallbackProgressForHeat(h);
+        }
       }
       if (judgesRes.status === 'fulfilled') {
         patch.judges = judgesRes.value;
@@ -357,7 +439,7 @@ export function App() {
     } finally {
       setRefreshing(false);
     }
-  }, [api]);
+  }, [api, promoteFallbackProgressForHeat]);
 
   // Drain offline outbox queue (serialized with ref mutex to prevent concurrent duplicate flushes)
   const runOutboxFlush = useCallback(async () => {
@@ -400,7 +482,6 @@ export function App() {
     }
   }, [api, mergeHeatFromServer]);
 
-  const runOutboxFlushRef = useRef(runOutboxFlush);
   runOutboxFlushRef.current = runOutboxFlush;
   const mergeHeatFromServerRef = useRef(mergeHeatFromServer);
   mergeHeatFromServerRef.current = mergeHeatFromServer;
@@ -483,12 +564,15 @@ export function App() {
       : null;
 
   useEffect(() => {
-    if (!activeLaneKey) return;
+    if (!activeLaneKey || activeHeatId == null) return;
     let cancelled = false;
+    const hydrationStartedAt = Date.now();
     Promise.all([
       kvGet<LaneLiveCursor>(`laneDraft:${activeLaneKey}`),
       kvGet<Record<number, LaneLiveCursor>>(`laneBlocks:${activeLaneKey}`),
-    ]).then(([draft, blockDrafts]) => {
+      listOutbox(),
+      loadLocalFallbackTimers(),
+    ]).then(([draft, blockDrafts, queued, savedFallbacks]) => {
       if (cancelled) return;
       if (blockDrafts && Object.keys(blockDrafts).length > 0) {
         setLocalBlockCursors((prev) => ({
@@ -497,15 +581,20 @@ export function App() {
         }));
       }
       if (!draft) return;
-      const hasQueued = outboxRef.current.some((i) => i.key === `live:${activeLaneKey}`);
-      if (hasQueued) {
+      // Do not clobber a tap that happened while IDB hydration was in flight
+      if ((lastLocalTapAtRef.current[activeLaneKey] ?? 0) >= hydrationStartedAt) return;
+      const hasQueued = queued.some((i) => i.key === `live:${activeLaneKey}`);
+      const hasFallback = Boolean(
+        savedFallbacks[activeHeatId] || localFallbackTimersRef.current[activeHeatId]
+      );
+      if (hasQueued || hasFallback) {
         setLocalCursors((prev) => ({ ...prev, [activeLaneKey]: draft }));
       }
     });
     return () => {
       cancelled = true;
     };
-  }, [activeLaneKey]);
+  }, [activeLaneKey, activeHeatId]);
 
   const activeHeat = useMemo(
     () => (activeHeatId != null ? heats.find((h) => h.id === activeHeatId) ?? null : null),
@@ -839,23 +928,29 @@ export function App() {
           nextLockedHeat={nextLockedHeat}
           onUpdateCursor={handleLaneCursorUpdate}
           onStartLocalFallback={() =>
-            setLocalFallbackTimers((prev) => ({
-              ...prev,
-              [activeHeat.id]: {
-                heatId: activeHeat.id,
-                startedAtMs: Date.now(),
-                stoppedAtMs: null,
-              },
-            }))
+            setLocalFallbackTimers((prev) => {
+              const next = {
+                ...prev,
+                [activeHeat.id]: {
+                  heatId: activeHeat.id,
+                  startedAtMs: Date.now(),
+                  stoppedAtMs: null,
+                },
+              };
+              saveLocalFallbackTimers(next).catch(() => {});
+              return next;
+            })
           }
           onStopLocalFallback={() =>
             setLocalFallbackTimers((prev) => {
               const cur = prev[activeHeat.id];
               if (!cur) return prev;
-              return {
+              const next = {
                 ...prev,
                 [activeHeat.id]: { ...cur, stoppedAtMs: Date.now() },
               };
+              saveLocalFallbackTimers(next).catch(() => {});
+              return next;
             })
           }
           onOpenScorecard={() =>

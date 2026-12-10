@@ -7,10 +7,13 @@ import {
   enqueueLiveUpdate,
   enqueueScoreSubmission,
   flushOutbox,
+  hasUnsyncedLocalFallbackProgress,
   listOutbox,
   loadCachedBundle,
+  loadLocalFallbackTimers,
   mergeAndSaveCachedBundle,
   saveCachedBundle,
+  saveLocalFallbackTimers,
   updateQueuedScorePinAndRetry,
 } from './syncEngine';
 
@@ -207,5 +210,90 @@ describe('syncEngine', () => {
     if (afterError[0].kind === 'LIVE_UPDATE') {
       expect(afterError[0].payload.currentReps).toBe(60);
     }
+  });
+
+  it('persists local fallback timers and detects unsynced fallback progress against fresh server lane (AUD-5)', async () => {
+    await saveLocalFallbackTimers({
+      7: { heatId: 7, startedAtMs: 1_700_000_000_000, stoppedAtMs: null },
+    });
+    const loaded = await loadLocalFallbackTimers();
+    expect(loaded[7]?.startedAtMs).toBe(1_700_000_000_000);
+
+    const serverFreshLane = {
+      id: 1,
+      laneNumber: 1,
+      participantId: 10,
+      participantName: 'Athlete A',
+      bibNumber: 1,
+      boxClub: null,
+      country: null,
+      judgeId: null,
+      judgeName: null,
+      judgeCode: null,
+      liveStatus: 'ACTIVE' as const,
+      currentBlockIndex: 0,
+      currentRound: 1,
+      currentMovementIndex: 0,
+      currentReps: 0,
+      noRepCount: 0,
+      currentWeight: null,
+      lastTiebreakSeconds: null,
+      finishTimeSeconds: null,
+      liveRank: null,
+      lastUpdatedAt: null,
+    };
+
+    expect(
+      hasUnsyncedLocalFallbackProgress(
+        {
+          liveStatus: 'FINISHED',
+          currentBlockIndex: 0,
+          currentRound: 3,
+          currentMovementIndex: 0,
+          currentReps: 60,
+          noRepCount: 0,
+          currentWeight: null,
+          lastTiebreakSeconds: null,
+          finishTimeSeconds: 210.4,
+        },
+        serverFreshLane
+      )
+    ).toBe(true);
+
+    // Zero local progress should NOT block server sync
+    expect(
+      hasUnsyncedLocalFallbackProgress(
+        {
+          liveStatus: 'ACTIVE',
+          currentBlockIndex: 0,
+          currentRound: 1,
+          currentMovementIndex: 0,
+          currentReps: 0,
+          noRepCount: 0,
+          currentWeight: null,
+          lastTiebreakSeconds: null,
+          finishTimeSeconds: null,
+        },
+        serverFreshLane
+      )
+    ).toBe(false);
+
+    // Server already ahead (non-zero reps) should NOT be treated as fresh
+    expect(
+      hasUnsyncedLocalFallbackProgress(
+        {
+          liveStatus: 'ACTIVE',
+          currentBlockIndex: 0,
+          currentRound: 1,
+          currentMovementIndex: 0,
+          currentReps: 10,
+          noRepCount: 0,
+          currentWeight: null,
+          lastTiebreakSeconds: null,
+          finishTimeSeconds: null,
+        },
+        { ...serverFreshLane, currentReps: 25 }
+      )
+    ).toBe(false);
   });
 });
