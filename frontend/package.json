@@ -16,7 +16,7 @@
     "@fontsource/ibm-plex-sans": "^5.2.5",
     "@fontsource/jetbrains-mono": "^5.2.5",
     "@stomp/stompjs": "^7.1.1",
-    "preact": "^10.26.4"
+    "preact": "^11.3.0"
   },
   "devDependencies": {
     "@preact/preset-vite": "^2.10.2",
