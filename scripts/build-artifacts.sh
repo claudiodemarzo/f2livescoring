@@ -112,7 +112,7 @@ resolve_mvn() {
     echo "$MVN_CMD"
     return
   fi
-  if [[ "$OFFLINE" == "true" ]] && command -v mvn >/dev/null 2>&1; then
+  if command -v mvn >/dev/null 2>&1; then
     echo "mvn"
     return
   fi
@@ -120,11 +120,7 @@ resolve_mvn() {
     echo "$ROOT_DIR/mvnw"
     return
   fi
-  if command -v mvn >/dev/null 2>&1; then
-    echo "mvn"
-    return
-  fi
-  echo "Error: neither ./mvnw nor mvn was found on PATH." >&2
+  echo "Error: neither mvn nor ./mvnw was found on PATH." >&2
   exit 1
 }
 

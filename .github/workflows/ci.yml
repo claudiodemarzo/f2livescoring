@@ -36,7 +36,7 @@ jobs:
         run: npm --prefix frontend ci
 
       - name: TypeScript typecheck
-        run: npm --prefix frontend exec tsc -- --noEmit
+        run: npm --prefix frontend run typecheck
 
       - name: Run unit tests (Vitest)
         run: npm --prefix frontend test
@@ -74,7 +74,7 @@ jobs:
           cache: maven
 
       - name: Run Maven test suite (H2)
-        run: ./mvnw -B test
+        run: mvn -B test
 
       - name: Summarize Surefire test results
         if: always()
@@ -146,10 +146,10 @@ jobs:
           cache: maven
 
       - name: Verify Flyway V1..V8, Hibernate validation & seed data on PostgreSQL 16
-        run: ./mvnw -B test -Dtest=F2livescoringApplicationTests
+        run: mvn -B test -Dtest=F2livescoringApplicationTests
 
       - name: Verify full End-to-End competition workflow on PostgreSQL 16
-        run: ./mvnw -B test -Dtest=CompetitionEndToEndIntegrationTest#fullCircle21CompetitionFlowEndToEnd
+        run: mvn -B test -Dtest=CompetitionEndToEndIntegrationTest#fullCircle21CompetitionFlowEndToEnd
 
       - name: Upload PostgreSQL test reports on failure
         if: failure()

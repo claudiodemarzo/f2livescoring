@@ -31,7 +31,7 @@ jobs:
       - name: Install, typecheck, test and build PWA
         run: |
           npm --prefix frontend ci
-          npm --prefix frontend exec tsc -- --noEmit
+          npm --prefix frontend run typecheck
           npm --prefix frontend test
           npm --prefix frontend run build
 
@@ -59,7 +59,7 @@ jobs:
           cache: maven
 
       - name: Run full Maven test suite
-        run: ./mvnw -B test
+        run: mvn -B test
 
   verify-backend-postgres:
     name: Verify Backend PostgreSQL 16 (Release Gate)
@@ -97,8 +97,8 @@ jobs:
 
       - name: Verify Flyway migrations and E2E competition flow on PostgreSQL 16
         run: |
-          ./mvnw -B test -Dtest=F2livescoringApplicationTests
-          ./mvnw -B test -Dtest=CompetitionEndToEndIntegrationTest#fullCircle21CompetitionFlowEndToEnd
+          mvn -B test -Dtest=F2livescoringApplicationTests
+          mvn -B test -Dtest=CompetitionEndToEndIntegrationTest#fullCircle21CompetitionFlowEndToEnd
 
   publish-release:
     name: Build Artifacts & Create GitHub Release
