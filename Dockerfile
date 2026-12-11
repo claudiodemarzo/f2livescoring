@@ -16,7 +16,7 @@ COPY src ./src
 COPY --from=frontend-build /frontend/dist ./src/main/resources/static
 RUN mvn -B -DskipTests -Drevision=${APP_VERSION} -Df2.git.commit=${GIT_COMMIT} package
 
-FROM eclipse-temurin:17-jre
+FROM eclipse-temurin:24-jre
 ARG APP_VERSION=0.1.0-SNAPSHOT
 ARG GIT_COMMIT=unknown
 LABEL org.opencontainers.image.title="F2LiveScoring" \
