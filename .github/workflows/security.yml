@@ -28,12 +28,14 @@ jobs:
         uses: actions/checkout@v7
 
       - name: Scan repository for leaked secrets
+        shell: bash
         run: |
           docker run --rm \
             -v "${GITHUB_WORKSPACE}:/src:ro" \
             ghcr.io/aquasecurity/trivy:latest \
             fs \
             --scanners secret \
+            --offline-scan \
             --exit-code 1 \
             --format table \
             /src
@@ -46,14 +48,27 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v7
 
+      - name: Set up JDK 17 and Maven cache
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: "17"
+          cache: maven
+
+      - name: Populate local Maven cache for offline Trivy POM resolution
+        run: mvn -B -q test-compile
+
       - name: Scan Maven, npm lockfile, Dockerfile and Compose manifests
+        shell: bash
         run: |
           REPORT_FILE="$(mktemp)"
           docker run --rm \
             -v "${GITHUB_WORKSPACE}:/src:ro" \
+            -v "${HOME}/.m2:/root/.m2:ro" \
             ghcr.io/aquasecurity/trivy:latest \
             fs \
             --scanners vuln,misconfig \
+            --offline-scan \
             --severity HIGH,CRITICAL \
             --ignore-unfixed \
             --exit-code 0 \
