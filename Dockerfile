@@ -1,5 +1,5 @@
 # Multi-stage build for F2LiveScoring (Judge Terminal PWA + Spring Boot backend)
-FROM node:24-alpine AS frontend-build
+FROM node:25-alpine AS frontend-build
 WORKDIR /frontend
 COPY frontend/package.json frontend/package-lock.json ./
 RUN npm ci
