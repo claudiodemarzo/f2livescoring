@@ -124,7 +124,7 @@ Connect to `/ws` (or SockJS `/ws-sockjs`) with optional STOMP `CONNECT` header `
 
 # Frontend unit tests (Vitest) & TypeScript typecheck
 npm --prefix frontend test
-npm --prefix frontend exec tsc -- --noEmit
+npm --prefix frontend run typecheck
 ```
 
 ---

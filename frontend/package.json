@@ -5,6 +5,7 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
+    "typecheck": "tsc --noEmit",
     "build": "tsc --noEmit && vite build",
     "build:static": "tsc --noEmit && vite build --outDir ../src/main/resources/static --emptyOutDir",
     "preview": "vite preview",
