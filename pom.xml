@@ -5,7 +5,7 @@
     <parent>
         <groupId>org.springframework.boot</groupId>
         <artifactId>spring-boot-starter-parent</artifactId>
-        <version>4.1.0</version>
+        <version>4.2.1</version>
         <relativePath/>
     </parent>
     <groupId>org.demarzo</groupId>
@@ -18,7 +18,7 @@
         <revision>0.1.0-SNAPSHOT</revision>
         <f2.git.commit>unknown</f2.git.commit>
         <java.version>17</java.version>
-        <springdoc.version>3.2.1</springdoc.version>
+        <springdoc.version>3.3.0</springdoc.version>
         <zxing.version>3.5.4</zxing.version>
     </properties>
 
